@@ -33,7 +33,7 @@ struct RoomPlanScanView: View {
                         Text("VacTrace AR")
                             .font(.headline.weight(.bold))
                             .foregroundStyle(.white)
-                        Text("Step 1 of 3 · RoomPlan Scan")
+                        Text("Step 1 of 4 · RoomPlan Scan")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.white.opacity(0.8))
                     }

@@ -377,9 +377,71 @@ public enum YawControlMode: String, CaseIterable, Identifiable, Sendable {
 
 public enum AppStage: Sendable, Equatable {
     case scanningFloor
+    case aligningFloor
     case drawingHeadBox
     case vacuuming
     case summary
+}
+
+/// Pure rigid SE(2) + height alignment transform for lining up a scanned RoomPlan floor plan
+/// with the real room without ever resizing it (`scale` is strictly fixed at `1.0×`).
+public struct FloorRigidTransform: Sendable, Equatable {
+    /// Center of rotation in floor-grid local `(x, z)` meters (typically the room center).
+    public var pivot: FloorPoint
+    public var offsetX: Float
+    public var offsetZ: Float
+    public var yawRadians: Float
+    public var floorY: Float
+
+    public init(
+        pivot: FloorPoint = FloorPoint(0, 0),
+        offsetX: Float = 0,
+        offsetZ: Float = 0,
+        yawRadians: Float = 0,
+        floorY: Float = -1.1
+    ) {
+        self.pivot = pivot
+        self.offsetX = offsetX
+        self.offsetZ = offsetZ
+        self.yawRadians = PolygonMath.normalizeAngle(yawRadians)
+        self.floorY = floorY
+    }
+
+    /// Maps a point in grid/floor-plan coordinates into aligned AR world coordinates.
+    public func floorToWorld(_ local: FloorPoint) -> FloorPoint {
+        let dx = local.x - pivot.x
+        let dz = local.z - pivot.z
+        let c = cos(yawRadians)
+        let s = sin(yawRadians)
+        return FloorPoint(
+            pivot.x + offsetX + dx * c - dz * s,
+            pivot.z + offsetZ + dx * s + dz * c
+        )
+    }
+
+    /// Maps an AR world point into grid/floor-plan coordinates (inverse of `floorToWorld`).
+    public func worldToFloor(_ world: FloorPoint) -> FloorPoint {
+        let dx = world.x - (pivot.x + offsetX)
+        let dz = world.z - (pivot.z + offsetZ)
+        let c = cos(-yawRadians)
+        let s = sin(-yawRadians)
+        return FloorPoint(
+            pivot.x + dx * c - dz * s,
+            pivot.z + dx * s + dz * c
+        )
+    }
+
+    /// Maps an AR world head pose into grid/floor-plan coordinates so coverage painting
+    /// and minimap indicators always match the manually aligned room plan & bed cutouts!
+    public func worldToFloor(_ pose: HeadPose2D) -> HeadPose2D {
+        HeadPose2D(
+            center: worldToFloor(pose.center),
+            yawRadians: PolygonMath.normalizeAngle(pose.yawRadians - yawRadians),
+            elevationMeters: pose.elevationMeters,
+            confidence: pose.confidence,
+            timestamp: pose.timestamp
+        )
+    }
 }
 
 /// Real-world measurement computed by raycasting the 4 corners of a screen-drawn box onto `y = floorY`.

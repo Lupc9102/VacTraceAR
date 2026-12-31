@@ -136,4 +136,40 @@ struct RoomPlanAndBoxTests {
         #expect(abs(roundTrip.width - raw.width) < 1e-5)
         #expect(abs(roundTrip.height - raw.height) < 1e-5)
     }
+
+    @Test func floorRigidTransformRoundTripAndAlignedPainting() {
+        // Rotate floor plan 45° around (0,0) and shift (+0.6, -0.4), zero scaling!
+        let tx = FloorRigidTransform(
+            pivot: FloorPoint(0, 0),
+            offsetX: 0.6,
+            offsetZ: -0.4,
+            yawRadians: .pi * 0.25,
+            floorY: -1.1
+        )
+        let localPt = FloorPoint(0.5, -0.2)
+        let worldPt = tx.floorToWorld(localPt)
+        let back = tx.worldToFloor(worldPt)
+        #expect(back.distance(to: localPt) < 1e-4)
+
+        // Check rigid distance preservation (NO resizing!)
+        let a = FloorPoint(-0.8, 0.3)
+        let b = FloorPoint(0.9, -0.5)
+        #expect(abs(tx.floorToWorld(a).distance(to: tx.floorToWorld(b)) - a.distance(to: b)) < 1e-4)
+
+        // Bed sitting at local (0.5, -0.5) inside the aligned room stays clean even when swept in world coords!
+        let floor = RoomFloorBoundary(polygon: [FloorPoint(-2, -2), FloorPoint(2, -2), FloorPoint(2, 2), FloorPoint(-2, 2)], floorY: -1.1)
+        let bed = RoomObstacleFootprint(label: "Bed", polygon: [FloorPoint(0.1, -0.9), FloorPoint(0.9, -0.9), FloorPoint(0.9, -0.1), FloorPoint(0.1, -0.1)], bottomY: -1.1, topY: -0.5)
+        guard let locked = RoomPlanFloorBuilder.bake(floors: [floor], obstacles: [bed], cellSize: 0.04) else {
+            Issue.record("Expected valid locked floor")
+            return
+        }
+        let head = HeadFootprint(widthMeters: 0.28, depthMeters: 0.10, suctionWidthRatio: 1.0, shapeKind: .rectangle)
+        let worldOnBed = HeadPose2D(center: tx.floorToWorld(FloorPoint(0.5, -0.5)), yawRadians: tx.yawRadians)
+        locked.grid.applyPose(tx.worldToFloor(worldOnBed), footprint: head)
+        #expect(locked.grid.cellValue(at: FloorPoint(0.5, -0.5)) == 0)
+
+        let worldOnOpen = HeadPose2D(center: tx.floorToWorld(FloorPoint(-0.8, 0.6)), yawRadians: tx.yawRadians)
+        locked.grid.applyPose(tx.worldToFloor(worldOnOpen), footprint: head)
+        #expect(locked.grid.cellValue(at: FloorPoint(-0.8, 0.6)) >= 2)
+    }
 }

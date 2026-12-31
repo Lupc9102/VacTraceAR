@@ -16,6 +16,8 @@ struct ContentView: View {
                 switch manager.stage {
                 case .scanningFloor:
                     EmptyView()
+                case .aligningFloor:
+                    AlignFloorView(manager: manager)
                 case .drawingHeadBox:
                     DrawHeadBoxView(manager: manager)
                 case .vacuuming:

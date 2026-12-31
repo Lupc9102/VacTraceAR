@@ -89,9 +89,9 @@ struct DrawHeadBoxView: View {
                 VStack(spacing: 0) {
                     HStack {
                         Button {
-                            manager.rescanRoom()
+                            manager.reopenFloorAlignment()
                         } label: {
-                            Label("Rescan", systemImage: "chevron.left")
+                            Label("Align", systemImage: "chevron.left")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
@@ -99,7 +99,7 @@ struct DrawHeadBoxView: View {
                                 .background(.ultraThinMaterial, in: Capsule())
                         }
                         Spacer()
-                        Text("Step 2 of 3 · Lock Head Contrast")
+                        Text("Step 3 of 4 · Lock Head Contrast")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)

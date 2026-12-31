@@ -80,7 +80,7 @@ struct VacuumHUDView: View {
                             MinimapView(
                                 image: manager.minimapImage,
                                 grid: manager.coverageGrid,
-                                headPose: manager.currentHeadPose,
+                                headPose: manager.floorLocalHeadPose,
                                 footprint: manager.footprint
                             )
                             .frame(width: 96, height: 96)
@@ -157,6 +157,11 @@ struct VacuumHUDView: View {
                                 Toggle("Cut out tables & chairs", isOn: $manager.excludeTablesAndChairs)
                                 Divider()
                                 Button {
+                                    manager.reopenFloorAlignment()
+                                } label: {
+                                    Label("Re-align Floor Plan", systemImage: "rotate.left.and.right")
+                                }
+                                Button {
                                     manager.runEdgeCaseDemo()
                                 } label: {
                                     Label("Demo: Straight / 90° / 45°", systemImage: "sparkles")
@@ -209,7 +214,7 @@ struct VacuumHUDView: View {
                     MinimapView(
                         image: manager.minimapImage,
                         grid: manager.coverageGrid,
-                        headPose: manager.currentHeadPose,
+                        headPose: manager.floorLocalHeadPose,
                         footprint: manager.footprint
                     )
                     .aspectRatio(1, contentMode: .fit)

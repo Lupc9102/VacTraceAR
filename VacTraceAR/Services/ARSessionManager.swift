@@ -229,6 +229,12 @@ public final class ARSessionManager: ObservableObject {
             syncBridgeConfig()
         }
     }
+    @Published public var floorTransform: FloorRigidTransform = FloorRigidTransform() {
+        didSet {
+            lockedFloorY = floorTransform.floorY
+            applyFloorOverlayTransform()
+        }
+    }
     @Published public var trackedScreenQuad: [CGPoint]?
     @Published public var boxCalibrationWarning: String?
 
@@ -237,6 +243,10 @@ public final class ARSessionManager: ObservableObject {
     @Published public var diagnostics: TrackingDiagnostics = .idle
     @Published public var minimapImage: UIImage?
     @Published public var currentHeadPose: HeadPose2D?
+
+    public var floorLocalHeadPose: HeadPose2D? {
+        currentHeadPose.map { floorTransform.worldToFloor($0) }
+    }
 
     public private(set) var coverageGrid: CoverageGrid?
     public private(set) var lockedFloorY: Float = -1.1
@@ -505,6 +515,14 @@ public final class ARSessionManager: ObservableObject {
     private func transitionToDrawingBox(with locked: LockedFloorData, preserveWorldOrigin: Bool) {
         lockedFloorY = locked.floorY
         coverageGrid = locked.grid
+        let bounds = locked.grid.worldBounds
+        floorTransform = FloorRigidTransform(
+            pivot: FloorPoint(bounds.centerX, bounds.centerZ),
+            offsetX: 0,
+            offsetZ: 0,
+            yawRadians: 0,
+            floorY: locked.floorY
+        )
         sessionError = nil
         boxCalibrationWarning = nil
         trackedScreenQuad = nil
@@ -513,16 +531,14 @@ public final class ARSessionManager: ObservableObject {
         arSession.delegateQueue = bridge.queue
         arSession.delegate = bridge
 
-        // Resume ARWorldTracking with depth semantics WITHOUT resetting tracking so RoomPlan coords stay locked!
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
-            config.frameSemantics.insert(.smoothedSceneDepth)
-        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            config.frameSemantics.insert(.sceneDepth)
+        // Do NOT overwrite an already-running RoomPlan ARWorldTrackingConfiguration — restarting
+        // `arSession.run(...)` is a primary cause of sudden yaw/offset shifts after scanning!
+        if !preserveWorldOrigin || arSession.configuration == nil {
+            let config = ARWorldTrackingConfiguration()
+            config.planeDetection = [.horizontal]
+            let options: ARSession.RunOptions = preserveWorldOrigin ? [] : [.resetTracking, .removeExistingAnchors]
+            arSession.run(config, options: options)
         }
-        let options: ARSession.RunOptions = preserveWorldOrigin ? [] : [.resetTracking, .removeExistingAnchors]
-        arSession.run(config, options: options)
 
         setupFloorOverlayEntity(grid: locked.grid, floorY: locked.floorY)
         rebuildHeadGhostMesh()
@@ -530,7 +546,84 @@ public final class ARSessionManager: ObservableObject {
         refreshMinimap()
 
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        stage = .aligningFloor
+        syncBridgeConfig()
+    }
+
+    // MARK: - Rigid Manual Floor Plan Alignment (Move + Rotate, Scale Locked at 1.0×)
+
+    /// Slides the floor plan horizontally relative to the camera's viewing direction and/or rotates it
+    /// around the room center. Strictly rigid (NO scaling/resizing).
+    public func applyFloorAlignmentDelta(screenPanDelta: CGSize, deltaYawRadians: Float, viewSize: CGSize) {
+        var next = floorTransform
+        if abs(deltaYawRadians) > 1e-5 {
+            // Two-finger CCW twist on screen looking down rotates the floor plan CCW on the floor (`-yaw` in +Z down).
+            next.yawRadians = PolygonMath.normalizeAngle(next.yawRadians + deltaYawRadians)
+        }
+        if screenPanDelta != .zero, let frame = arSession.currentFrame {
+            let cam = frame.camera.transform
+            let camY = cam.columns.3.y
+            let heightAboveFloor = max(0.4, min(3.0, camY - next.floorY))
+            let minDim = max(200.0, Float(min(viewSize.width, viewSize.height)))
+            let metersPerPt = max(0.0015, min(0.009, heightAboveFloor * 1.15 / minDim))
+
+            var right = SIMD2<Float>(cam.columns.0.x, cam.columns.0.z)
+            let rLen = simd_length(right)
+            right = rLen > 1e-4 ? right / rLen : SIMD2<Float>(1, 0)
+
+            var forward = SIMD2<Float>(-cam.columns.2.x, -cam.columns.2.z)
+            let fLen = simd_length(forward)
+            forward = fLen > 1e-4 ? forward / fLen : SIMD2<Float>(0, -1)
+
+            let dx = Float(screenPanDelta.width) * metersPerPt
+            let dy = Float(-screenPanDelta.height) * metersPerPt
+            let worldMove = right * dx + forward * dy
+            next.offsetX += worldMove.x
+            next.offsetZ += worldMove.y
+        }
+        floorTransform = next
+        syncBridgeConfig()
+    }
+
+    public func nudgeFloorYaw(degrees: Float) {
+        var next = floorTransform
+        next.yawRadians = PolygonMath.normalizeAngle(next.yawRadians + degrees * .pi / 180.0)
+        floorTransform = next
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    public func nudgeFloorY(meters: Float) {
+        var next = floorTransform
+        next.floorY += meters
+        floorTransform = next
+        syncBridgeConfig()
+    }
+
+    public func resetFloorAlignment() {
+        guard let grid = coverageGrid else { return }
+        let b = grid.worldBounds
+        floorTransform = FloorRigidTransform(
+            pivot: FloorPoint(b.centerX, b.centerZ),
+            offsetX: 0,
+            offsetZ: 0,
+            yawRadians: 0,
+            floorY: cachedFloors.first?.floorY ?? floorTransform.floorY
+        )
+        syncBridgeConfig()
+    }
+
+    public func confirmFloorAlignment() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         stage = .drawingHeadBox
+        syncBridgeConfig()
+    }
+
+    public func reopenFloorAlignment() {
+        isPaused = true
+        trackedScreenQuad = nil
+        bridge.resetTracker()
+        coverageGrid?.breakStroke()
+        stage = .aligningFloor
         syncBridgeConfig()
     }
 
@@ -1008,7 +1101,8 @@ public final class ARSessionManager: ObservableObject {
             lastAimCenter = pt
 
             let pose = HeadPose2D(center: pt, yawRadians: yaw, elevationMeters: 0, confidence: 0.95, timestamp: update.timestamp)
-            applyActivePose(pose, paint: grid.isFloor(at: pt), diagText: "Aim · \(Int(round(yaw * 180 / .pi)))°")
+            let localPt = floorTransform.worldToFloor(pt)
+            applyActivePose(pose, paint: grid.isFloor(at: localPt), diagText: "Aim · \(Int(round(yaw * 180 / .pi)))°")
 
         case .wandMount:
             trackedScreenQuad = nil
@@ -1068,7 +1162,9 @@ public final class ARSessionManager: ObservableObject {
             return
         }
 
-        if grid.applyPose(pose, footprint: footprint) {
+        // Convert world-space head pose into the manually aligned floor-plan frame before sweeping coverage!
+        let floorPose = floorTransform.worldToFloor(pose)
+        if grid.applyPose(floorPose, footprint: footprint) {
             let now = CACurrentMediaTime()
             if now - lastTextureUpload >= 0.045 {
                 lastTextureUpload = now
@@ -1097,6 +1193,7 @@ public final class ARSessionManager: ObservableObject {
     }
 
     public func handleRotationGesture(deltaRadians: Float) {
+        guard stage == .vacuuming else { return }
         manualYawDegrees = PolygonMath.normalizeAngle((manualYawDegrees * .pi / 180.0) + deltaRadians) * 180.0 / .pi
         yawControlMode = .manualOffset
         if trackingMode == .manualTest, let cur = currentHeadPose {
@@ -1152,10 +1249,15 @@ public final class ARSessionManager: ObservableObject {
 
         _ = demoLine(x: b.centerX - 0.70, zStart: cy + 0.85, zEnd: cy - 0.85, yaw: 0, startTime: t0)
         _ = demoLine(x: b.centerX - 0.15, zStart: cy + 0.85, zEnd: cy - 0.85, yaw: .pi * 0.5, startTime: t0 + 1.0)
-        let endPose = demoLine(x: b.centerX + 0.45, zStart: cy + 0.95, zEnd: cy - 0.85, yaw: .pi * 0.25, startTime: t0 + 2.0)
+        let localEnd = demoLine(x: b.centerX + 0.45, zStart: cy + 0.95, zEnd: cy - 0.85, yaw: .pi * 0.25, startTime: t0 + 2.0)
 
-        currentHeadPose = endPose
-        updateHeadGhostTransform(pose: endPose, active: true)
+        let worldEnd = HeadPose2D(
+            center: floorTransform.floorToWorld(localEnd.center),
+            yawRadians: PolygonMath.normalizeAngle(localEnd.yawRadians + floorTransform.yawRadians),
+            timestamp: localEnd.timestamp
+        )
+        currentHeadPose = worldEnd
+        updateHeadGhostTransform(pose: worldEnd, active: true)
         forceTextureRefresh()
         refreshMinimap()
         let elapsed = accumulatedElapsed + (vacuumStartDate.map { Date().timeIntervalSince($0) } ?? 0)
@@ -1181,12 +1283,23 @@ public final class ARSessionManager: ObservableObject {
             mat.blending = .transparent(opacity: .init(floatLiteral: 1.0))
 
             let entity = ModelEntity(mesh: mesh, materials: [mat])
-            entity.position = SIMD3<Float>(b.centerX, floorY + 0.005, b.centerZ)
             worldAnchor.addChild(entity)
             floorOverlayEntity = entity
+            applyFloorOverlayTransform()
         } catch {
             sessionError = "Overlay texture error: \(error.localizedDescription)"
         }
+    }
+
+    private func applyFloorOverlayTransform() {
+        guard let entity = floorOverlayEntity else { return }
+        entity.position = SIMD3<Float>(
+            floorTransform.pivot.x + floorTransform.offsetX,
+            floorTransform.floorY + 0.005,
+            floorTransform.pivot.z + floorTransform.offsetZ
+        )
+        // Rotate around room center matching `FloorRigidTransform` (`angle: -yaw` around +Y).
+        entity.orientation = simd_quatf(angle: -floorTransform.yawRadians, axis: SIMD3<Float>(0, 1, 0))
     }
 
     private func uploadFloorTexture(grid: CoverageGrid) {
