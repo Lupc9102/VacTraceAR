@@ -12,10 +12,30 @@ struct CoverageGridTests {
         shapeKind: .rectangle
     )
 
+    /// Feeds realistic AR-rate poses along a line segment (e.g. ~5–10 cm per frame).
+    private func sweepLine(
+        grid: CoverageGrid,
+        from start: FloorPoint,
+        to end: FloorPoint,
+        yaw: Float,
+        footprint: HeadFootprint,
+        steps: Int = 20,
+        startTime: TimeInterval = 0,
+        dt: TimeInterval = 0.05
+    ) {
+        for i in 0...steps {
+            let t = Float(i) / Float(steps)
+            let p = FloorPoint.lerp(start, end, t: t)
+            grid.applyPose(
+                HeadPose2D(center: p, yawRadians: yaw, timestamp: startTime + Double(i) * dt),
+                footprint: footprint
+            )
+        }
+    }
+
     @Test func straightForwardSweepClearsFullWidth() {
         let grid = CoverageGrid.rectangular(minX: -1, minZ: -1, widthMeters: 2, depthMeters: 2, cellSize: 0.02)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, -0.5), yawRadians: 0, timestamp: 0), footprint: rectHead)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, 0.5), yawRadians: 0, timestamp: 1), footprint: rectHead)
+        sweepLine(grid: grid, from: FloorPoint(0, -0.5), to: FloorPoint(0, 0.5), yaw: 0, footprint: rectHead)
 
         let stats = grid.stats(elapsedSeconds: 1)
         // Exact analytical swept area: 0.28 × (1.00 + 0.10) = 0.308 m²
@@ -24,8 +44,7 @@ struct CoverageGridTests {
 
     @Test func rotated90DegreesClearsThinSlice() {
         let grid = CoverageGrid.rectangular(minX: -1, minZ: -1, widthMeters: 2, depthMeters: 2, cellSize: 0.02)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, -0.5), yawRadians: .pi * 0.5, timestamp: 0), footprint: rectHead)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, 0.5), yawRadians: .pi * 0.5, timestamp: 1), footprint: rectHead)
+        sweepLine(grid: grid, from: FloorPoint(0, -0.5), to: FloorPoint(0, 0.5), yaw: .pi * 0.5, footprint: rectHead)
 
         let stats = grid.stats(elapsedSeconds: 1)
         // Sideways thin slice analytical area: 0.10 × (1.00 + 0.28) = 0.128 m²
@@ -38,8 +57,7 @@ struct CoverageGridTests {
     @Test func diagonal45SweepMatchesAnalyticalProjectedWidth() {
         let grid = CoverageGrid.rectangular(minX: -1, minZ: -1, widthMeters: 2, depthMeters: 2, cellSize: 0.01)
         let yaw = Float.pi * 0.25
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, -0.5), yawRadians: yaw, timestamp: 0), footprint: rectHead)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, 0.5), yawRadians: yaw, timestamp: 1), footprint: rectHead)
+        sweepLine(grid: grid, from: FloorPoint(0, -0.5), to: FloorPoint(0, 0.5), yaw: yaw, footprint: rectHead)
 
         let stats = grid.stats(elapsedSeconds: 1)
         // Analytical perpendicular width along X = W*cos(45°) + D*sin(45°) = 0.2687 m.
@@ -55,8 +73,10 @@ struct CoverageGridTests {
         let stats = grid.stats(elapsedSeconds: 0.5)
         // Sweeping a 0.28 × 0.10 rectangle through 90° covers substantially more than the resting 0.028 m² area.
         #expect(stats.coveredAreaM2 > 0.055)
-        // A corner along the 45° arc at radius 0.14 m should be cleaned!
-        #expect(grid.cellValue(at: FloorPoint(0.10, 0.10)) >= 2)
+        // Inside the swept 0.14 m arc along the 45° diagonal MUST be cleaned (cell center ~0.095, 0.095 -> r = 0.134 m).
+        #expect(grid.cellValue(at: FloorPoint(0.09, 0.09)) >= 2)
+        // Well outside the farthest corner radius (0.1487 m) MUST stay uncovered.
+        #expect(grid.cellValue(at: FloorPoint(0.12, 0.12)) == 1)
     }
 
     @Test func jumpBreakPreventsFalseStreakAcrossRoom() {
@@ -89,9 +109,9 @@ struct CoverageGridTests {
         #expect(grid.multiPassCells == 0)
 
         // Push forward, then pull back over the same strip -> registers Pass 2!
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, 0.4), yawRadians: 0, timestamp: 0.6), footprint: rectHead)
-        grid.applyPose(HeadPose2D(center: FloorPoint(0, -0.4), yawRadians: 0, timestamp: 1.1), footprint: rectHead)
-        #expect(grid.multiPassCells > 100)
+        sweepLine(grid: grid, from: FloorPoint(0, -0.4), to: FloorPoint(0, 0.4), yaw: 0, footprint: rectHead, steps: 10, startTime: 0.3, dt: 0.05)
+        sweepLine(grid: grid, from: FloorPoint(0, 0.4), to: FloorPoint(0, -0.4), yaw: 0, footprint: rectHead, steps: 10, startTime: 0.85, dt: 0.05)
+        #expect(grid.multiPassCells > 200)
         #expect(grid.cellValue(at: FloorPoint(0, 0)) >= 3)
     }
 
@@ -105,8 +125,7 @@ struct CoverageGridTests {
         let giantHead = HeadFootprint(name: "Giant", widthMeters: 0.80, depthMeters: 0.45, suctionWidthRatio: 1.0, shapeKind: .rectangle)
         for x in stride(from: Float(0), through: Float(2.0), by: Float(0.35)) {
             grid.breakStroke()
-            grid.applyPose(HeadPose2D(center: FloorPoint(x, 0), yawRadians: 0, timestamp: 0), footprint: giantHead)
-            grid.applyPose(HeadPose2D(center: FloorPoint(x, 2), yawRadians: 0, timestamp: 0.5), footprint: giantHead)
+            sweepLine(grid: grid, from: FloorPoint(x, 0), to: FloorPoint(x, 2), yaw: 0, footprint: giantHead, steps: 12)
         }
         let stats = grid.stats(elapsedSeconds: 5)
         #expect(stats.coverageFraction >= 0.99 && stats.coverageFraction <= 1.0)
