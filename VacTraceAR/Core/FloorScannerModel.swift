@@ -38,7 +38,7 @@ public struct LockedFloorData: Sendable {
 /// Accumulates LiDAR floor mesh vertices and/or ARKit horizontal planes during Step 1,
 /// determines the dominant floor height `floorY`, closes tiny noise pinholes, and bakes a
 /// clean `CoverageGrid` mask hugged tightly around walls, sofas, beds, and doorways.
-public final class FloorScannerModel: Sendable {
+public final class FloorScannerModel: @unchecked Sendable {
     public let tileSize: Float
 
     /// Per-anchor floor height samples (bucketed in 4 cm vertical bins so tables/beds don't pollute floor Y).
