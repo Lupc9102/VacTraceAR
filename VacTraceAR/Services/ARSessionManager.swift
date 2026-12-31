@@ -11,8 +11,22 @@ private struct FramePoseUpdate: Sendable {
     let cameraTransform: simd_float4x4
     let timestamp: TimeInterval
     let detection: HeadDetectionResult?
-    let screenRectNormalized: CGRect?
+    let screenQuadNormalized: [CGPoint]?
     let reticleFloorPoint: FloorPoint?
+}
+
+/// Live result of snapping a user-drawn box to the vacuum head's pixel-contrast rectangle.
+public struct ContrastSnapPreview: Sendable {
+    public let widthMeters: Float
+    public let depthMeters: Float
+    public let yawRadians: Float
+    public let center: FloorPoint
+    public let confidence: Float
+    public let foregroundYCbCr: [Float]
+    /// 4 perspective-projected screen corners in normalized viewport coords (`0...1`, top-left origin).
+    public let screenQuadNormalized: [CGPoint]
+    /// Raw top-left normalized box matching the snapped quad (for seeding `VNTrackObjectRequest`).
+    public let visionRect: CGRect
 }
 
 /// Off-main-thread ARKit session delegate attached **after** RoomPlan stops scanning.
@@ -28,6 +42,7 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
     private var isPaused: Bool = false
     private var lockedFloorY: Float?
     private var footprint = HeadFootprint()
+    private var contrastSensitivity: Float = 0.50
     private var viewportSize = CGSize(width: 390, height: 844)
     private var lastEmit: TimeInterval = 0
 
@@ -39,6 +54,7 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
         trackingMode: TrackingMode,
         isPaused: Bool,
         footprint: HeadFootprint,
+        contrastSensitivity: Float,
         lockedFloorY: Float?,
         viewportSize: CGSize
     ) {
@@ -47,14 +63,15 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
         self.trackingMode = trackingMode
         self.isPaused = isPaused
         self.footprint = footprint
+        self.contrastSensitivity = contrastSensitivity
         self.lockedFloorY = lockedFloorY
         self.viewportSize = viewportSize
         stateLock.unlock()
     }
 
-    func seedBox(visionRect: CGRect, initialPose: HeadPose2D) {
+    func seedBox(visionRect: CGRect, initialPose: HeadPose2D, referenceHeadYCbCr: [Float]?) {
         queue.async { [tracker] in
-            tracker.seed(visionRect: visionRect, initialPose: initialPose)
+            tracker.seed(visionRect: visionRect, initialPose: initialPose, referenceHeadYCbCr: referenceHeadYCbCr)
         }
     }
 
@@ -75,6 +92,7 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
         let paused = self.isPaused
         let floorY = self.lockedFloorY
         let fp = self.footprint
+        let sens = self.contrastSensitivity
         let vpSize = self.viewportSize
         stateLock.unlock()
 
@@ -104,18 +122,25 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
                 imageResolution: frame.camera.imageResolution,
                 floorY: floorY,
                 footprint: fp,
+                contrastSensitivity: sens,
                 timestamp: ts
             )
-            var screenRect: CGRect?
-            if let raw = detection?.trackedRawImageRect, vpSize.width > 1, vpSize.height > 1 {
-                let displayTx = frame.displayTransform(for: .portrait, viewportSize: vpSize)
-                screenRect = BoxGeometryProjector.mapNormalizedRect(raw, using: displayTx)
+            var screenQuad: [CGPoint]?
+            if let corners = detection?.worldQuadCorners, vpSize.width > 1, vpSize.height > 1 {
+                screenQuad = corners.map { c in
+                    let pt = frame.camera.projectPoint(
+                        SIMD3<Float>(c.x, floorY + 0.008, c.z),
+                        orientation: .portrait,
+                        viewportSize: vpSize
+                    )
+                    return CGPoint(x: pt.x / vpSize.width, y: pt.y / vpSize.height)
+                }
             }
             onFramePose?(FramePoseUpdate(
                 cameraTransform: camTransform,
                 timestamp: ts,
                 detection: detection,
-                screenRectNormalized: screenRect,
+                screenQuadNormalized: screenQuad,
                 reticleFloorPoint: reticlePt
             ))
         } else {
@@ -123,7 +148,7 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
                 cameraTransform: camTransform,
                 timestamp: ts,
                 detection: nil,
-                screenRectNormalized: nil,
+                screenQuadNormalized: nil,
                 reticleFloorPoint: reticlePt
             ))
         }
@@ -158,7 +183,7 @@ public final class ARSessionManager: ObservableObject {
         didSet {
             syncBridgeConfig()
             coverageGrid?.breakStroke()
-            trackedScreenRect = nil
+            trackedScreenQuad = nil
             diagnostics = .idle
         }
     }
@@ -199,7 +224,12 @@ public final class ARSessionManager: ObservableObject {
     private var finalizeTimeoutTask: Task<Void, Never>?
 
     // Box calibration & live tracking feedback
-    @Published public var trackedScreenRect: CGRect?
+    @Published public var contrastSensitivity: Float = 0.50 {
+        didSet {
+            syncBridgeConfig()
+        }
+    }
+    @Published public var trackedScreenQuad: [CGPoint]?
     @Published public var boxCalibrationWarning: String?
 
     // Vacuuming feedback
@@ -477,7 +507,7 @@ public final class ARSessionManager: ObservableObject {
         coverageGrid = locked.grid
         sessionError = nil
         boxCalibrationWarning = nil
-        trackedScreenRect = nil
+        trackedScreenQuad = nil
 
         // Take ownership of `arSession.delegate` now that RoomPlan has stopped.
         arSession.delegateQueue = bridge.queue
@@ -539,12 +569,146 @@ public final class ARSessionManager: ObservableObject {
             trackingMode: trackingMode,
             isPaused: isPaused,
             footprint: footprint,
+            contrastSensitivity: contrastSensitivity,
             lockedFloorY: lockedFloorY,
             viewportSize: latestViewportSize
         )
     }
 
-    // MARK: - Stage 2: Draw-a-Box Ground-Plane Calibration
+    // MARK: - Stage 2: Pixel-Contrast Rectangle Snap & Calibration
+
+    /// Immediately locks onto the vacuum head's **exact rotated rectangle by pixel contrast** inside the
+    /// user-drawn box, projects the 4 real-world floor corners back to screen coordinates, and returns
+    /// exact width/depth/yaw + foreground YCbCr color signature!
+    public func snapHeadByContrast(screenRect: CGRect, viewSize: CGSize) -> ContrastSnapPreview? {
+        guard viewSize.width > 1, viewSize.height > 1,
+              screenRect.width >= 20, screenRect.height >= 20,
+              let frame = arSession.currentFrame else {
+            return nil
+        }
+        latestViewportSize = viewSize
+        let normScreen = CGRect(
+            x: max(0, screenRect.minX / viewSize.width),
+            y: max(0, screenRect.minY / viewSize.height),
+            width: min(1, screenRect.width / viewSize.width),
+            height: min(1, screenRect.height / viewSize.height)
+        )
+        let invDisplay = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
+        let rawRect = BoxGeometryProjector.mapNormalizedRect(normScreen, using: invDisplay)
+
+        guard let hit = ContrastHeadDetector.detect(
+            colorBuffer: frame.capturedImage,
+            rawRect: rawRect,
+            cameraTransform: frame.camera.transform,
+            intrinsics: frame.camera.intrinsics,
+            imageResolution: frame.camera.imageResolution,
+            floorY: lockedFloorY,
+            referenceHeadYCbCr: nil,
+            sensitivity: contrastSensitivity,
+            gridResolution: 96
+        ) else {
+            return nil
+        }
+
+        let r = hit.orientedRect
+        let screenQuad = r.corners.map { c in
+            let pt = frame.camera.projectPoint(
+                SIMD3<Float>(c.x, lockedFloorY + 0.008, c.z),
+                orientation: .portrait,
+                viewportSize: viewSize
+            )
+            return CGPoint(x: pt.x / viewSize.width, y: pt.y / viewSize.height)
+        }
+
+        let xs = screenQuad.map(\.x), ys = screenQuad.map(\.y)
+        let qNorm = CGRect(
+            x: max(0, (xs.min() ?? normScreen.minX) - 0.02),
+            y: max(0, (ys.min() ?? normScreen.minY) - 0.02),
+            width: min(1, ((xs.max() ?? normScreen.maxX) - (xs.min() ?? normScreen.minX)) + 0.04),
+            height: min(1, ((ys.max() ?? normScreen.maxY) - (ys.min() ?? normScreen.minY)) + 0.04)
+        )
+        let qRaw = BoxGeometryProjector.mapNormalizedRect(qNorm, using: invDisplay)
+        let visionRect = BoxGeometryProjector.rawTopLeftToVisionBottomLeft(qRaw)
+
+        return ContrastSnapPreview(
+            widthMeters: max(0.04, min(0.80, r.width)),
+            depthMeters: max(0.03, min(0.45, r.depth)),
+            yawRadians: r.yawRadians,
+            center: r.center,
+            confidence: hit.confidence,
+            foregroundYCbCr: hit.foregroundYCbCr,
+            screenQuadNormalized: screenQuad,
+            visionRect: visionRect
+        )
+    }
+
+    /// Locks the snapped pixel-contrast oriented rectangle and starts tracking immediately!
+    public func confirmSnappedHeadAndStart(preview: ContrastSnapPreview?, screenRect: CGRect, viewSize: CGSize) {
+        latestViewportSize = viewSize
+        boxCalibrationWarning = nil
+
+        if let snap = preview ?? snapHeadByContrast(screenRect: screenRect, viewSize: viewSize),
+           let frame = arSession.currentFrame {
+            var fp = footprint
+            fp.name = "Contrast Head"
+            fp.widthMeters = snap.widthMeters
+            fp.depthMeters = snap.depthMeters
+            fp.shapeKind = .rectangle
+            footprint = fp
+            rebuildHeadGhostMesh()
+
+            let startPose = HeadPose2D(
+                center: snap.center,
+                yawRadians: snap.yawRadians,
+                elevationMeters: 0,
+                confidence: snap.confidence,
+                timestamp: frame.timestamp
+            )
+            bridge.seedBox(
+                visionRect: snap.visionRect,
+                initialPose: startPose,
+                referenceHeadYCbCr: snap.foregroundYCbCr
+            )
+            trackedScreenQuad = snap.screenQuadNormalized
+            trackingMode = .boxTrack
+            beginVacuumSession(initialPose: startPose)
+            return
+        }
+
+        if let measurement = measureBoxOnFloor(screenRect: screenRect, viewSize: viewSize),
+           let frame = arSession.currentFrame {
+            var fp = footprint
+            fp.name = "Tracked Head"
+            fp.widthMeters = measurement.widthMeters
+            fp.depthMeters = measurement.depthMeters
+            fp.shapeKind = .rectangle
+            footprint = fp
+            rebuildHeadGhostMesh()
+
+            let normScreen = CGRect(
+                x: screenRect.minX / viewSize.width,
+                y: screenRect.minY / viewSize.height,
+                width: screenRect.width / viewSize.width,
+                height: screenRect.height / viewSize.height
+            )
+            let invDisplay = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
+            let rawRect = BoxGeometryProjector.mapNormalizedRect(normScreen, using: invDisplay)
+            let visionRect = BoxGeometryProjector.rawTopLeftToVisionBottomLeft(rawRect)
+
+            let startPose = HeadPose2D(
+                center: measurement.center,
+                yawRadians: measurement.yawRadians,
+                elevationMeters: 0,
+                confidence: 0.7,
+                timestamp: frame.timestamp
+            )
+            bridge.seedBox(visionRect: visionRect, initialPose: startPose, referenceHeadYCbCr: nil)
+            trackingMode = .boxTrack
+            beginVacuumSession(initialPose: startPose)
+        } else {
+            boxCalibrationWarning = "Couldn't detect a contrasting head on the floor — adjust Contrast slider, aim closer/lower, or tap Skip."
+        }
+    }
 
     /// Live-measures the real-world dimensions `(width × depth cm)` of a screen box drawn over
     /// the vacuum head by raycasting all 4 corners onto the locked `y = lockedFloorY` floor plane.
@@ -624,8 +788,8 @@ public final class ARSessionManager: ObservableObject {
                 confidence: 1.0,
                 timestamp: frame.timestamp
             )
-            bridge.seedBox(visionRect: visionRect, initialPose: startPose)
-            trackedScreenRect = normScreen
+            bridge.seedBox(visionRect: visionRect, initialPose: startPose, referenceHeadYCbCr: nil)
+            trackedScreenQuad = nil
             trackingMode = .boxTrack
             beginVacuumSession(initialPose: startPose)
         } else {
@@ -641,7 +805,7 @@ public final class ARSessionManager: ObservableObject {
 
     public func reopenDrawBox() {
         isPaused = true
-        trackedScreenRect = nil
+        trackedScreenQuad = nil
         bridge.resetTracker()
         coverageGrid?.breakStroke()
         stage = .drawingHeadBox
@@ -691,7 +855,7 @@ public final class ARSessionManager: ObservableObject {
         vacuumStartDate = nil
         timer?.invalidate()
         timer = nil
-        trackedScreenRect = nil
+        trackedScreenQuad = nil
         if let grid = coverageGrid {
             stats = grid.stats(elapsedSeconds: accumulatedElapsed)
         }
@@ -738,7 +902,7 @@ public final class ARSessionManager: ObservableObject {
         stats = .empty
         minimapImage = nil
         currentHeadPose = nil
-        trackedScreenRect = nil
+        trackedScreenQuad = nil
         diagnostics = .idle
         sessionError = nil
         isFinalizingScan = false
@@ -791,14 +955,14 @@ public final class ARSessionManager: ObservableObject {
         switch trackingMode {
         case .boxTrack:
             if let det = update.detection {
-                trackedScreenRect = update.screenRectNormalized
+                trackedScreenQuad = update.screenQuadNormalized
                 let wasLocked = diagnostics.isLocked
                 if det.diagnostics.isLocked && !wasLocked {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
                 applyActivePose(det.pose, paint: grid.isFloor(at: det.pose.center) || true, diagText: det.diagnostics.statusText)
             } else {
-                trackedScreenRect = nil
+                trackedScreenQuad = nil
                 diagnostics = TrackingDiagnostics(
                     statusText: "Lost box — tap Redraw Box",
                     isLocked: false,
@@ -811,7 +975,7 @@ public final class ARSessionManager: ObservableObject {
             }
 
         case .aimReticle:
-            trackedScreenRect = nil
+            trackedScreenQuad = nil
             guard let pt = update.reticleFloorPoint else {
                 diagnostics = TrackingDiagnostics(
                     statusText: "Aim down at the floor",
@@ -847,7 +1011,7 @@ public final class ARSessionManager: ObservableObject {
             applyActivePose(pose, paint: grid.isFloor(at: pt), diagText: "Aim · \(Int(round(yaw * 180 / .pi)))°")
 
         case .wandMount:
-            trackedScreenRect = nil
+            trackedScreenQuad = nil
             let origin = SIMD3<Float>(
                 update.cameraTransform.columns.3.x,
                 update.cameraTransform.columns.3.y,
@@ -877,7 +1041,7 @@ public final class ARSessionManager: ObservableObject {
             applyActivePose(pose, paint: true, diagText: "Wand · \(Int(round(currentWandYaw * 180 / .pi)))°")
 
         case .manualTest:
-            trackedScreenRect = nil
+            trackedScreenQuad = nil
         }
     }
 
@@ -1048,28 +1212,44 @@ public final class ARSessionManager: ObservableObject {
         headInnerEntity = nil
         headArrowEntity = nil
 
-        guard let shellMesh = makePolygonMesh(footprint.shellPolygon, yOffset: 0) else { return }
-        var shellMat = makeUnlitMaterial()
-        shellMat.color = .init(tint: UIColor(white: 1.0, alpha: 0.25))
-        shellMat.blending = .transparent(opacity: .init(floatLiteral: 0.55))
+        let hw = footprint.widthMeters * 0.5
+        let hd = footprint.depthMeters * 0.5
+        let bar: Float = 0.008
 
-        let root = ModelEntity(mesh: shellMesh, materials: [shellMat])
+        let root = ModelEntity()
+        var edgeMat = makeUnlitMaterial()
+        edgeMat.color = .init(tint: UIColor(red: 0.25, green: 0.96, blue: 0.68, alpha: 0.90))
+        edgeMat.blending = .transparent(opacity: .init(floatLiteral: 0.90))
+
+        let topRail = ModelEntity(mesh: .generatePlane(width: footprint.widthMeters, depth: bar), materials: [edgeMat])
+        topRail.position = SIMD3<Float>(0, 0.004, -hd)
+        let botRail = ModelEntity(mesh: .generatePlane(width: footprint.widthMeters, depth: bar), materials: [edgeMat])
+        botRail.position = SIMD3<Float>(0, 0.004, hd)
+        let leftRail = ModelEntity(mesh: .generatePlane(width: bar, depth: footprint.depthMeters), materials: [edgeMat])
+        leftRail.position = SIMD3<Float>(-hw, 0.004, 0)
+        let rightRail = ModelEntity(mesh: .generatePlane(width: bar, depth: footprint.depthMeters), materials: [edgeMat])
+        rightRail.position = SIMD3<Float>(hw, 0.004, 0)
+
+        root.addChild(topRail)
+        root.addChild(botRail)
+        root.addChild(leftRail)
+        root.addChild(rightRail)
 
         if let innerMesh = makePolygonMesh(footprint.effectivePolygon, yOffset: 0.002) {
             var innerMat = makeUnlitMaterial()
-            innerMat.color = .init(tint: UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.72))
-            innerMat.blending = .transparent(opacity: .init(floatLiteral: 0.65))
+            innerMat.color = .init(tint: UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.16))
+            innerMat.blending = .transparent(opacity: .init(floatLiteral: 0.20))
             let inner = ModelEntity(mesh: innerMesh, materials: [innerMat])
             root.addChild(inner)
             headInnerEntity = inner
         }
 
         let arrowPoly = [
-            FloorPoint(0, footprint.depthMeters * 0.85),
-            FloorPoint(-0.025, footprint.depthMeters * 0.42),
-            FloorPoint(0.025, footprint.depthMeters * 0.42)
+            FloorPoint(0, hd + 0.045),
+            FloorPoint(-0.022, hd + 0.012),
+            FloorPoint(0.022, hd + 0.012)
         ]
-        if let arrowMesh = makePolygonMesh(arrowPoly, yOffset: 0.004) {
+        if let arrowMesh = makePolygonMesh(arrowPoly, yOffset: 0.005) {
             var arrowMat = makeUnlitMaterial()
             arrowMat.color = .init(tint: .white)
             let arrow = ModelEntity(mesh: arrowMesh, materials: [arrowMat])
@@ -1085,15 +1265,15 @@ public final class ARSessionManager: ObservableObject {
     private func updateHeadGhostTransform(pose: HeadPose2D, active: Bool) {
         guard let entity = headGhostEntity else { return }
         entity.isEnabled = true
-        entity.position = SIMD3<Float>(pose.center.x, lockedFloorY + 0.012, pose.center.z)
+        entity.position = SIMD3<Float>(pose.center.x, lockedFloorY + 0.008, pose.center.z)
         entity.orientation = simd_quatf(angle: -pose.yawRadians, axis: SIMD3<Float>(0, 1, 0))
 
         if let inner = headInnerEntity {
             var mat = makeUnlitMaterial()
             mat.color = .init(tint: active
-                ? UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.72)
-                : UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 0.60))
-            mat.blending = .transparent(opacity: .init(floatLiteral: 0.65))
+                ? UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.18)
+                : UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 0.22))
+            mat.blending = .transparent(opacity: .init(floatLiteral: 0.22))
             inner.model?.materials = [mat]
         }
     }

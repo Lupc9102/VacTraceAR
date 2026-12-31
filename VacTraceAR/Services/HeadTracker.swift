@@ -132,21 +132,24 @@ public enum BoxGeometryProjector {
 public struct HeadDetectionResult: Sendable {
     public let pose: HeadPose2D
     public let diagnostics: TrackingDiagnostics
-    /// Tracked bounding box in normalized **raw image** top-left coords (mapped to screen in UI).
+    /// Tracked search box in normalized **raw image** top-left coords.
     public let trackedRawImageRect: CGRect?
+    /// Exact 4 world-space floor corners of the pixel-contrast oriented rectangle (for perspective-exact HUD quad).
+    public let worldQuadCorners: [FloorPoint]?
 }
 
 /// Hybrid vacuum-head tracker driven directly by the box the user draws on screen:
-/// 1. Tracks that exact screen region across frames with Apple Vision `VNTrackObjectRequest` (`.accurate`).
-/// 2. Projects the tracked box center onto the locked `y = floorY` plane via camera intrinsics.
-/// 3. Computes exact world-space rotation (yaw) via **LiDAR floor-elevation 2D PCA strictly inside
-///    the tracked box** (so it cannot jump to clutter across the room!), falling back gracefully
-///    to travel-perpendicular swivel kinematics when motion-blurred or partially occluded.
+/// 1. Keeps the coarse search window riding smoothly with `VNTrackObjectRequest` (`.accurate`).
+/// 2. Re-locks tightly onto the vacuum head's **exact pixel-contrast rectangle** inside that window
+///    every frame using `ContrastHeadDetector` + the locked foreground YCbCr color signature.
+/// 3. Computes exact world-space position AND **rotation (yaw)** via rotating-calipers on the
+///    ground-plane-projected contrast mask (falling back to swivel kinematics on heavy motion blur).
 public final class BoxObjectTracker: @unchecked Sendable {
     private var sequenceHandler = VNSequenceRequestHandler()
     private var trackingRequest: VNTrackObjectRequest?
     private var lastPose: HeadPose2D?
     private var smoothedYaw: Float?
+    private var referenceHeadYCbCr: [Float]?
     private var consecutiveLowConf: Int = 0
 
     public init() {}
@@ -156,11 +159,13 @@ public final class BoxObjectTracker: @unchecked Sendable {
         trackingRequest = nil
         lastPose = nil
         smoothedYaw = nil
+        referenceHeadYCbCr = nil
         consecutiveLowConf = 0
     }
 
-    /// Seeds tracking with a Vision bottom-left normalized rect in raw `capturedImage` coordinates (`orientation: .up`).
-    public func seed(visionRect: CGRect, initialPose: HeadPose2D) {
+    /// Seeds tracking with a Vision bottom-left normalized rect in raw `capturedImage` coordinates (`orientation: .up`),
+    /// initial floor pose, and optional locked YCbCr head color signature from the contrast snap.
+    public func seed(visionRect: CGRect, initialPose: HeadPose2D, referenceHeadYCbCr: [Float]? = nil) {
         sequenceHandler = VNSequenceRequestHandler()
         let obs = VNDetectedObjectObservation(boundingBox: visionRect)
         let req = VNTrackObjectRequest(detectedObjectObservation: obs)
@@ -168,6 +173,7 @@ public final class BoxObjectTracker: @unchecked Sendable {
         trackingRequest = req
         lastPose = initialPose
         smoothedYaw = initialPose.yawRadians
+        self.referenceHeadYCbCr = referenceHeadYCbCr
         consecutiveLowConf = 0
     }
 
@@ -180,11 +186,12 @@ public final class BoxObjectTracker: @unchecked Sendable {
         imageResolution: CGSize,
         floorY: Float,
         footprint: HeadFootprint,
+        contrastSensitivity: Float = 0.5,
         timestamp: TimeInterval
     ) -> HeadDetectionResult? {
         guard let request = trackingRequest else { return nil }
 
-        // 1. Run Apple Vision visual object tracking on the raw camera image (`orientation: .up`).
+        // 1. Run Apple Vision visual tracking to follow fast translation across frames.
         do {
             try sequenceHandler.perform([request], on: colorBuffer, orientation: .up)
         } catch {
@@ -197,11 +204,10 @@ public final class BoxObjectTracker: @unchecked Sendable {
             return nil
         }
 
-        // Feed the updated observation into the next frame request.
         request.inputObservation = result
 
         let visionConf = Float(result.confidence)
-        if visionConf < 0.25 {
+        if visionConf < 0.20 {
             consecutiveLowConf += 1
             if consecutiveLowConf > 15 {
                 trackingRequest = nil
@@ -212,7 +218,87 @@ public final class BoxObjectTracker: @unchecked Sendable {
 
         let rawRect = BoxGeometryProjector.visionBottomLeftToRawTopLeft(result.boundingBox)
 
-        // 2. Ray-project the tracked box center directly onto the locked horizontal floor plane `y = floorY`.
+        // 2. Primary lock: snap tightly onto the vacuum head's rotated rectangle by **pixel contrast** inside the search box!
+        if let contrastHit = ContrastHeadDetector.detect(
+            colorBuffer: colorBuffer,
+            rawRect: rawRect,
+            cameraTransform: cameraTransform,
+            intrinsics: intrinsics,
+            imageResolution: imageResolution,
+            floorY: floorY,
+            referenceHeadYCbCr: referenceHeadYCbCr,
+            sensitivity: contrastSensitivity,
+            gridResolution: 84
+        ) {
+            let rect = contrastHit.orientedRect
+            let smoothedCenter: FloorPoint
+            if let prev = lastPose {
+                let moveDist = prev.center.distance(to: rect.center)
+                let alpha = min(0.82, max(0.32, moveDist / 0.12))
+                smoothedCenter = FloorPoint.lerp(prev.center, rect.center, t: alpha)
+            } else {
+                smoothedCenter = rect.center
+            }
+
+            // Smooth undirected angle (prevents 180° flips while staying snappy on 90°/45° turns!).
+            let rawYaw = rect.yawRadians
+            let finalYaw: Float
+            if let prevYaw = smoothedYaw {
+                let aligned = PolygonMath.alignUndirectedAxis(rawYaw, near: prevYaw)
+                let aspectRatio = max(1.0, rect.width / max(0.02, rect.depth))
+                let trust = max(0.28, min(0.85, (aspectRatio - 1.15) / 1.35))
+                finalYaw = PolygonMath.lerpAngle(from: prevYaw, to: aligned, t: trust)
+            } else {
+                finalYaw = rawYaw
+            }
+
+            // Slowly adapt reference head color for lighting changes across rooms.
+            if let old = referenceHeadYCbCr, old.count == 3, contrastHit.confidence > 0.65 {
+                referenceHeadYCbCr = [
+                    old[0] * 0.94 + contrastHit.foregroundYCbCr[0] * 0.06,
+                    old[1] * 0.94 + contrastHit.foregroundYCbCr[1] * 0.06,
+                    old[2] * 0.94 + contrastHit.foregroundYCbCr[2] * 0.06
+                ]
+            }
+
+            smoothedYaw = finalYaw
+            let pose = HeadPose2D(
+                center: smoothedCenter,
+                yawRadians: finalYaw,
+                elevationMeters: 0,
+                confidence: contrastHit.confidence,
+                timestamp: timestamp
+            )
+            lastPose = pose
+
+            // Reconstruct clean 4 corners using the smoothed pose + locked footprint dimensions so HUD never jitters!
+            let displayCorners = pose.worldPolygon(for: HeadFootprint(
+                widthMeters: footprint.widthMeters,
+                depthMeters: footprint.depthMeters,
+                suctionWidthRatio: 1.0,
+                suctionDepthRatio: 1.0,
+                shapeKind: .rectangle
+            ))
+
+            let deg = Int(round((finalYaw * 180.0 / .pi).truncatingRemainder(dividingBy: 180)))
+            let diag = TrackingDiagnostics(
+                statusText: "Contrast · \(Int(round(contrastHit.confidence * 100)))% · \(deg)°",
+                isLocked: true,
+                isLifted: false,
+                confidence: contrastHit.confidence,
+                detectedMajorCm: rect.width * 100,
+                detectedMinorCm: rect.depth * 100,
+                yawDegrees: finalYaw * 180.0 / .pi
+            )
+            return HeadDetectionResult(
+                pose: pose,
+                diagnostics: diag,
+                trackedRawImageRect: rawRect,
+                worldQuadCorners: displayCorners
+            )
+        }
+
+        // 3. Motion-blur / low-contrast fallback: project Vision box center onto `floorY` + swivel kinematics.
         let imgW = Float(max(1.0, imageResolution.width))
         let imgH = Float(max(1.0, imageResolution.height))
         let cx = intrinsics.columns.2.x
@@ -223,176 +309,46 @@ public final class BoxObjectTracker: @unchecked Sendable {
 
         let centerPxX = Float(rawRect.midX) * imgW
         let centerPxY = Float(rawRect.midY) * imgH
-
-        let rayCam = SIMD3<Float>(
-            (centerPxX - cx) / fx,
-            -((centerPxY - cy) / fy),
-            -1.0
-        )
+        let rayCam = SIMD3<Float>((centerPxX - cx) / fx, -((centerPxY - cy) / fy), -1.0)
         let origin = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let worldDir = SIMD3<Float>(
             cameraTransform.columns.0.x * rayCam.x + cameraTransform.columns.1.x * rayCam.y + cameraTransform.columns.2.x * rayCam.z,
             cameraTransform.columns.0.y * rayCam.x + cameraTransform.columns.1.y * rayCam.y + cameraTransform.columns.2.y * rayCam.z,
             cameraTransform.columns.0.z * rayCam.x + cameraTransform.columns.1.z * rayCam.y + cameraTransform.columns.2.z * rayCam.z
         )
-
         guard let rawCenter = BoxGeometryProjector.intersectFloor(origin: origin, direction: worldDir, floorY: floorY, minDistance: 0.12, maxDistance: 5.0) else {
             return nil
         }
 
-        // Light adaptive EMA smoothing to eliminate sub-pixel tremor while keeping fast pushes snappy.
-        let smoothedCenter: FloorPoint
-        if let prev = lastPose {
-            let moveDist = prev.center.distance(to: rawCenter)
-            let alpha = min(0.80, max(0.30, moveDist / 0.12))
-            smoothedCenter = FloorPoint.lerp(prev.center, rawCenter, t: alpha)
-        } else {
-            smoothedCenter = rawCenter
-        }
-
-        // 3. Determine exact head rotation (yaw) using LiDAR depth points strictly INSIDE the tracked box.
-        var yawSource = "Box"
-        var finalYaw = smoothedYaw ?? 0
-        var detectedMajCm = footprint.widthMeters * 100
-        var detectedMinCm = footprint.depthMeters * 100
-
-        if let depthBuffer,
-           let pca = extractBoxPCA(
-               depthBuffer: depthBuffer,
-               confidenceBuffer: confidenceBuffer,
-               rawBox: rawRect,
-               cameraTransform: cameraTransform,
-               intrinsics: intrinsics,
-               imageResolution: imageResolution,
-               floorY: floorY,
-               expectedRadius: max(footprint.widthMeters, footprint.depthMeters) * 0.85
-           ) {
-            detectedMajCm = pca.majorExtent * 100
-            detectedMinCm = pca.minorExtent * 100
-            if pca.elongationRatio > 1.25 {
-                let aligned = PolygonMath.alignUndirectedAxis(pca.majorAxisAngle, near: finalYaw)
-                let trust = max(0.18, min(0.75, (pca.elongationRatio - 1.15) / 1.4))
-                finalYaw = PolygonMath.lerpAngle(from: finalYaw, to: aligned, t: trust)
-                yawSource = "Box+LiDAR"
-            } else {
-                // Near-square top-down silhouette: fall back smoothly to travel direction.
-                finalYaw = SwivelKinematics.updateYaw(
-                    currentYaw: finalYaw,
-                    prevCenter: lastPose?.center,
-                    newCenter: smoothedCenter,
-                    wandYaw: finalYaw,
-                    swivelResponsiveness: 0.75
-                )
-            }
-        } else {
-            // Non-LiDAR or blurred frame: swivel kinematics keeps angle realistic along travel!
-            finalYaw = SwivelKinematics.updateYaw(
-                currentYaw: finalYaw,
-                prevCenter: lastPose?.center,
-                newCenter: smoothedCenter,
-                wandYaw: finalYaw,
-                swivelResponsiveness: 0.80
-            )
-        }
-
-        smoothedYaw = finalYaw
-        let pose = HeadPose2D(
-            center: smoothedCenter,
-            yawRadians: finalYaw,
-            elevationMeters: 0,
-            confidence: visionConf,
-            timestamp: timestamp
+        let smoothedCenter = lastPose.map { FloorPoint.lerp($0.center, rawCenter, t: 0.45) } ?? rawCenter
+        let finalYaw = SwivelKinematics.updateYaw(
+            currentYaw: smoothedYaw ?? 0,
+            prevCenter: lastPose?.center,
+            newCenter: smoothedCenter,
+            wandYaw: smoothedYaw ?? 0,
+            swivelResponsiveness: 0.80
         )
+        smoothedYaw = finalYaw
+        let pose = HeadPose2D(center: smoothedCenter, yawRadians: finalYaw, elevationMeters: 0, confidence: visionConf * 0.7, timestamp: timestamp)
         lastPose = pose
 
+        let displayCorners = pose.worldPolygon(for: HeadFootprint(
+            widthMeters: footprint.widthMeters,
+            depthMeters: footprint.depthMeters,
+            suctionWidthRatio: 1.0,
+            suctionDepthRatio: 1.0,
+            shapeKind: .rectangle
+        ))
         let deg = Int(round((finalYaw * 180.0 / .pi).truncatingRemainder(dividingBy: 180)))
         let diag = TrackingDiagnostics(
-            statusText: "\(yawSource) · \(Int(round(visionConf * 100)))% · \(deg)°",
+            statusText: "Follow · \(Int(round(visionConf * 100)))% · \(deg)°",
             isLocked: true,
             isLifted: false,
-            confidence: visionConf,
-            detectedMajorCm: detectedMajCm,
-            detectedMinorCm: detectedMinCm,
+            confidence: pose.confidence,
+            detectedMajorCm: footprint.widthMeters * 100,
+            detectedMinorCm: footprint.depthMeters * 100,
             yawDegrees: finalYaw * 180.0 / .pi
         )
-        return HeadDetectionResult(pose: pose, diagnostics: diag, trackedRawImageRect: rawRect)
-    }
-
-    private func extractBoxPCA(
-        depthBuffer: CVPixelBuffer,
-        confidenceBuffer: CVPixelBuffer?,
-        rawBox: CGRect,
-        cameraTransform: simd_float4x4,
-        intrinsics: simd_float3x3,
-        imageResolution: CGSize,
-        floorY: Float,
-        expectedRadius: Float
-    ) -> PolygonMath.PCAResult? {
-        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
-        if let confidenceBuffer {
-            CVPixelBufferLockBaseAddress(confidenceBuffer, .readOnly)
-        }
-        defer {
-            if let confidenceBuffer {
-                CVPixelBufferUnlockBaseAddress(confidenceBuffer, .readOnly)
-            }
-        }
-
-        let dW = CVPixelBufferGetWidth(depthBuffer)
-        let dH = CVPixelBufferGetHeight(depthBuffer)
-        let dRowBytes = CVPixelBufferGetBytesPerRow(depthBuffer)
-        guard let dBase = CVPixelBufferGetBaseAddress(depthBuffer), dW > 8, dH > 8 else { return nil }
-
-        let cBase = confidenceBuffer.flatMap { CVPixelBufferGetBaseAddress($0) }
-        let cRowBytes = confidenceBuffer.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
-
-        let resW = Float(max(1.0, imageResolution.width))
-        let resH = Float(max(1.0, imageResolution.height))
-        let sx = Float(dW) / resW
-        let sy = Float(dH) / resH
-        let fx = intrinsics.columns.0.x * sx
-        let fy = intrinsics.columns.1.y * sy
-        let cx = intrinsics.columns.2.x * sx
-        let cy = intrinsics.columns.2.y * sy
-        guard fx > 1, fy > 1 else { return nil }
-
-        // Expand slightly around the tracked screen box so tilted corners remain included.
-        let padX = rawBox.width * 0.15
-        let padY = rawBox.height * 0.15
-        let x0 = max(0, Int(floor((rawBox.minX - padX) * CGFloat(dW))))
-        let x1 = min(dW - 1, Int(ceil((rawBox.maxX + padX) * CGFloat(dW))))
-        let y0 = max(0, Int(floor((rawBox.minY - padY) * CGFloat(dH))))
-        let y1 = min(dH - 1, Int(ceil((rawBox.maxY + padY) * CGFloat(dH))))
-        guard x1 > x0, y1 > y0 else { return nil }
-
-        var pts: [FloorPoint] = []
-        pts.reserveCapacity(128)
-
-        for dy in y0...y1 {
-            let depthRow = dBase.advanced(by: dy * dRowBytes).assumingMemoryBound(to: Float32.self)
-            let confRow = cBase?.advanced(by: dy * cRowBytes).assumingMemoryBound(to: UInt8.self)
-            for dx in x0...x1 {
-                if let confRow, confRow[dx] < 1 { continue }
-                let depth = depthRow[dx]
-                if !depth.isFinite || depth < 0.18 || depth > 3.5 { continue }
-
-                let xCam = (Float(dx) - cx) * depth / fx
-                let yCam = -((Float(dy) - cy) * depth / fy)
-                let zCam = -depth
-                let world = cameraTransform * SIMD4<Float>(xCam, yCam, zCam, 1.0)
-                let h = world.y - floorY
-                if h >= 0.012 && h <= 0.18 {
-                    pts.append(FloorPoint(world.x, world.z))
-                }
-            }
-        }
-
-        guard pts.count >= 6 else { return nil }
-        let roughCenter = PolygonMath.centroid(pts)
-        // Reject any wand/wall outlier far from the core cluster.
-        let inliers = pts.filter { $0.distance(to: roughCenter) <= expectedRadius }
-        guard inliers.count >= 6 else { return nil }
-        return PolygonMath.computePCA(inliers)
+        return HeadDetectionResult(pose: pose, diagnostics: diag, trackedRawImageRect: rawRect, worldQuadCorners: displayCorners)
     }
 }

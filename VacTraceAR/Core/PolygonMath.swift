@@ -250,6 +250,109 @@ public enum PolygonMath {
         )
     }
 
+    public struct OrientedRect2D: Sendable, Equatable {
+        public let center: FloorPoint
+        /// Always the longer physical side (`width >= depth`), aligned along local `+X`.
+        public let width: Float
+        /// Always the shorter physical side (`depth <= width`), aligned along local `+Z`.
+        public let depth: Float
+        /// Angle in radians of the wide axis (`width`) relative to world `+X`.
+        public let yawRadians: Float
+        /// 4 rectangle corners in world `(x, z)` order: `(-hw,-hd), (+hw,-hd), (+hw,+hd), (-hw,+hd)` rotated by `yawRadians`.
+        public let corners: [FloorPoint]
+        public var area: Float { width * depth }
+    }
+
+    /// Computes the exact minimum-area enclosing oriented rectangle (rotating calipers on convex hull).
+    /// Always aligns the longer side along `width` (`yawRadians`).
+    public static func minAreaOrientedRect(_ points: [FloorPoint]) -> OrientedRect2D? {
+        guard points.count >= 3 else { return nil }
+        let hull = convexHull(points)
+        guard hull.count >= 3 else { return nil }
+
+        var bestArea: Float = .greatestFiniteMagnitude
+        var bestAngle: Float = 0
+        var bestW: Float = 0
+        var bestD: Float = 0
+        var bestMinU: Float = 0
+        var bestMaxU: Float = 0
+        var bestMinV: Float = 0
+        var bestMaxV: Float = 0
+
+        for i in 0..<hull.count {
+            let a = hull[i]
+            let b = hull[(i + 1) % hull.count]
+            let angle = atan2(b.z - a.z, b.x - a.x)
+            let ca = cos(-angle)
+            let sa = sin(-angle)
+            var minU: Float = .greatestFiniteMagnitude
+            var maxU: Float = -.greatestFiniteMagnitude
+            var minV: Float = .greatestFiniteMagnitude
+            var maxV: Float = -.greatestFiniteMagnitude
+            for p in hull {
+                let u = p.x * ca - p.z * sa
+                let v = p.x * sa + p.z * ca
+                if u < minU { minU = u }
+                if u > maxU { maxU = u }
+                if v < minV { minV = v }
+                if v > maxV { maxV = v }
+            }
+            let w = maxU - minU
+            let d = maxV - minV
+            let area = w * d
+            if area < bestArea && area > 1e-6 {
+                bestArea = area
+                bestAngle = angle
+                bestW = w
+                bestD = d
+                bestMinU = minU
+                bestMaxU = maxU
+                bestMinV = minV
+                bestMaxV = maxV
+            }
+        }
+
+        guard bestW > 1e-4, bestD > 1e-4 else { return nil }
+
+        // Transform center back from rotated frame to world coordinates.
+        let midU = (bestMinU + bestMaxU) * 0.5
+        let midV = (bestMinV + bestMaxV) * 0.5
+        let cw = cos(bestAngle)
+        let sw = sin(bestAngle)
+        let center = FloorPoint(midU * cw - midV * sw, midU * sw + midV * cw)
+
+        var width = bestW
+        var depth = bestD
+        var yaw = bestAngle
+        if depth > width {
+            swap(&width, &depth)
+            yaw += .pi * 0.5
+        }
+        yaw = normalizeAngle(yaw)
+
+        let hw = width * 0.5
+        let hd = depth * 0.5
+        let cy = cos(yaw)
+        let sy = sin(yaw)
+        let localCorners = [
+            FloorPoint(-hw, -hd),
+            FloorPoint(hw, -hd),
+            FloorPoint(hw, hd),
+            FloorPoint(-hw, hd)
+        ]
+        let corners = localCorners.map { p in
+            FloorPoint(center.x + p.x * cy - p.z * sy, center.z + p.x * sy + p.z * cy)
+        }
+
+        return OrientedRect2D(
+            center: center,
+            width: width,
+            depth: depth,
+            yawRadians: yaw,
+            corners: corners
+        )
+    }
+
     /// Computes normalized minimum-area bounding box angle so a top-down silhouette photo
     /// has its widest side aligned along local `X` (`[-0.5, 0.5]`).
     public static func canonicalizeSilhouette(_ contour: [FloorPoint], maxVertices: Int = 32) -> (points: [FloorPoint], aspectWidthOverDepth: Float)? {

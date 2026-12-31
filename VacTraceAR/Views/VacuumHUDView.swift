@@ -13,20 +13,12 @@ struct VacuumHUDView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // Live Vision tracking box overlay so you always see what's locked!
+                // Live perspective-rotated pixel-contrast quad hugging the vacuum head!
                 if manager.trackingMode == .boxTrack,
-                   let normRect = manager.trackedScreenRect,
+                   let quad = manager.trackedScreenQuad,
+                   quad.count == 4,
                    !manager.isPaused {
-                    let r = CGRect(
-                        x: normRect.minX * geo.size.width,
-                        y: normRect.minY * geo.size.height,
-                        width: normRect.width * geo.size.width,
-                        height: normRect.height * geo.size.height
-                    )
-                    Rectangle()
-                        .stroke(Color.mint.opacity(0.95), lineWidth: 2.5)
-                        .frame(width: max(18, r.width), height: max(18, r.height))
-                        .position(x: r.midX, y: r.midY)
+                    OrientedQuadOverlay(normalizedCorners: quad, viewSize: geo.size, color: .mint)
                         .allowsHitTesting(false)
                 }
 
