@@ -23,7 +23,11 @@ struct ARViewContainer: UIViewRepresentable {
         return arView
     }
 
-    func updateUIView(_ uiView: ARView, context: Context) {}
+    func updateUIView(_ uiView: ARView, context: Context) {
+        if uiView.bounds.width > 1 {
+            manager.updateViewportSize(uiView.bounds.size)
+        }
+    }
 
     @MainActor
     final class Coordinator: NSObject {
@@ -35,8 +39,7 @@ struct ARViewContainer: UIViewRepresentable {
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard gesture.state == .ended, let view = gesture.view else { return }
-            let point = gesture.location(in: view)
-            manager.handleTap(at: point)
+            manager.handleTap(at: gesture.location(in: view))
         }
 
         @objc func handleRotation(_ gesture: UIRotationGestureRecognizer) {

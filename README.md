@@ -1,6 +1,12 @@
 # VacTrace AR
 
-An iPhone AR + LiDAR vacuum coverage tracker. Scan your room floor so it glows translucent blue, load a photo of your vacuum cleaner head, and watch the exact swept area change color as you vacuum — including sideways thin slices, diagonal bands, and corner pivot rotations.
+An iPhone **RoomPlan + AR** vacuum coverage tracker. Scan your room with Apple RoomPlan so walls are straight and beds/sofas/cabinets are cut out automatically, drag a box on screen over your vacuum head to auto-measure it on the floor plane, and watch the translucent blue floor clear as you vacuum — including sideways thin slices, diagonal bands, and corner pivot rotations.
+
+## What's New in v2
+
+- **Apple RoomPlan Floor Plan (`RoomCaptureSession`)**: Straight architectural walls + automatic `CapturedRoom.Object` subtraction for beds, sofas, wardrobes/cabinets, and appliances (ignores wall-mounted TVs and floating objects), with a live **Cut out tables & chairs** toggle. Shares one continuous `ARSession` with RealityKit (`pauseARSession: false`) so world coordinates stay locked with zero drift.
+- **Fixed Translucent Blue Overlay**: True premultiplied-alpha texture rendering (~29% see-through blue) so you can clearly see your floor underneath. Defaults to **Blue → Clear** (bare floor revealed once vacuumed), with instant `Blue → Green` and `Heatmap` toggles.
+- **Draw-a-Box Tracking (`VNTrackObjectRequest` + Ground-Plane Projection)**: Drag a box directly over your vacuum head on screen — the 4 corners raycast onto the locked floor plane to calculate exact real-world width × depth automatically. Tracks the box with Apple Vision while running constrained LiDAR-elevation 2D PCA *inside* the tracked box for exact rotation (straight wide vs 90° thin slice vs 45° diagonal).
 
 ## Features
 

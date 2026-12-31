@@ -1,51 +1,36 @@
 import Foundation
 @preconcurrency import ARKit
 @preconcurrency import RealityKit
+@preconcurrency import RoomPlan
 import SwiftUI
 import UIKit
 import simd
 import Combine
 
-/// Sendable snapshot dispatched from the AR processing queue to `@MainActor`.
-private struct FloorScanSnapshot: Sendable {
-    let floorY: Float?
-    let areaM2: Double
-    let usedLiDAR: Bool
-    let previewGridImage: CGImage?
-    let previewBounds: CoverageGrid.BoundsWorld?
-}
-
 private struct FramePoseUpdate: Sendable {
     let cameraTransform: simd_float4x4
     let timestamp: TimeInterval
     let detection: HeadDetectionResult?
+    let screenRectNormalized: CGRect?
     let reticleFloorPoint: FloorPoint?
 }
 
-/// Off-main-thread ARKit session delegate that handles heavy LiDAR mesh parsing,
-/// floor plane ingestion, and 2D PCA vacuum head detection without stalling 60 FPS AR rendering.
+/// Off-main-thread ARKit session delegate attached **after** RoomPlan stops scanning.
+/// Runs Apple Vision `VNTrackObjectRequest` + constrained LiDAR-elevation 2D PCA synchronously
+/// on `queue` so `ARFrame` buffers are returned immediately with zero lag.
 private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "com.vactrace.arprocessing", qos: .userInteractive)
-    let scanner = FloorScannerModel(tileSize: 0.04)
-    let tracker = LiDARHeadTracker()
+    let tracker = BoxObjectTracker()
 
     private let stateLock = NSLock()
     private var stage: AppStage = .scanningFloor
-    private var trackingMode: TrackingMode = .autoLiDAR
+    private var trackingMode: TrackingMode = .boxTrack
     private var isPaused: Bool = false
     private var lockedFloorY: Float?
-    private var lockedBounds: CoverageGrid.BoundsWorld?
-    private var lockedMask: [UInt8] = []
-    private var lockedMaskWidth: Int = 0
-    private var lockedMaskHeight: Int = 0
-    private var lockedMaskCellSize: Float = 0.02
     private var footprint = HeadFootprint()
+    private var viewportSize = CGSize(width: 390, height: 844)
+    private var lastEmit: TimeInterval = 0
 
-    private var lastScanEmit: TimeInterval = 0
-    private var lastTrackEmit: TimeInterval = 0
-    private var isBusyTracking: Bool = false
-
-    var onScanSnapshot: (@Sendable (FloorScanSnapshot) -> Void)?
     var onFramePose: (@Sendable (FramePoseUpdate) -> Void)?
     var onSessionError: (@Sendable (String) -> Void)?
 
@@ -53,200 +38,34 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
         stage: AppStage,
         trackingMode: TrackingMode,
         isPaused: Bool,
-        footprint: HeadFootprint
+        footprint: HeadFootprint,
+        lockedFloorY: Float?,
+        viewportSize: CGSize
     ) {
         stateLock.lock()
         self.stage = stage
         self.trackingMode = trackingMode
         self.isPaused = isPaused
         self.footprint = footprint
+        self.lockedFloorY = lockedFloorY
+        self.viewportSize = viewportSize
         stateLock.unlock()
     }
 
-    func setLockedFloor(_ locked: LockedFloorData?) {
-        stateLock.lock()
-        if let locked {
-            lockedFloorY = locked.floorY
-            lockedBounds = locked.grid.worldBounds
-            lockedMask = locked.grid.cells
-            lockedMaskWidth = locked.grid.width
-            lockedMaskHeight = locked.grid.height
-            lockedMaskCellSize = locked.grid.cellSize
-        } else {
-            lockedFloorY = nil
-            lockedBounds = nil
-            lockedMask = []
-            lockedMaskWidth = 0
-            lockedMaskHeight = 0
-        }
-        stateLock.unlock()
-        tracker.reset()
-    }
-
-    func seedTracker(at point: FloorPoint) {
+    func seedBox(visionRect: CGRect, initialPose: HeadPose2D) {
         queue.async { [tracker] in
-            tracker.seed(at: point)
+            tracker.seed(visionRect: visionRect, initialPose: initialPose)
         }
     }
 
-    func resetScanner() {
-        scanner.reset()
-        tracker.reset()
-        setLockedFloor(nil)
+    func resetTracker() {
+        queue.async { [tracker] in
+            tracker.reset()
+        }
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
         onSessionError?(error.localizedDescription)
-    }
-
-    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
-        ingest(anchors: anchors)
-    }
-
-    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-        ingest(anchors: anchors)
-    }
-
-    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            for anchor in anchors {
-                if let plane = anchor as? ARPlaneAnchor {
-                    self.scanner.removePlane(id: plane.identifier)
-                }
-            }
-        }
-    }
-
-    func ingest(anchors: [ARAnchor]) {
-        stateLock.lock()
-        let currentStage = self.stage
-        stateLock.unlock()
-        guard currentStage == .scanningFloor else { return }
-
-        var floorVerts: [SIMD3<Float>] = []
-        var planeSamples: [FloorPlaneSample] = []
-
-        for anchor in anchors {
-            if let meshAnchor = anchor as? ARMeshAnchor {
-                let geom = meshAnchor.geometry
-                let verts = extractFloorVertices(from: geom, transform: meshAnchor.transform)
-                if !verts.isEmpty {
-                    floorVerts.append(contentsOf: verts)
-                }
-            } else if let plane = anchor as? ARPlaneAnchor, plane.alignment == .horizontal {
-                let worldBoundary = plane.geometry.boundaryVertices.map { local -> FloorPoint in
-                    let wp = plane.transform * SIMD4<Float>(local.x, local.y, local.z, 1.0)
-                    return FloorPoint(wp.x, wp.z)
-                }
-                let centerWorld = plane.transform * SIMD4<Float>(plane.center.x, plane.center.y, plane.center.z, 1.0)
-                let area = max(0.05, plane.planeExtent.width * plane.planeExtent.height)
-                planeSamples.append(FloorPlaneSample(
-                    id: plane.identifier,
-                    centerY: centerWorld.y,
-                    areaM2: area,
-                    worldBoundary: worldBoundary
-                ))
-            }
-        }
-
-        if floorVerts.isEmpty && planeSamples.isEmpty { return }
-        if !floorVerts.isEmpty {
-            self.scanner.ingestFloorMeshVertices(floorVerts)
-        }
-        for pl in planeSamples {
-            self.scanner.upsertPlane(pl)
-        }
-        let now = CACurrentMediaTime()
-        if now - self.lastScanEmit >= 0.25 {
-            self.lastScanEmit = now
-            let est = self.scanner.currentEstimate()
-            var previewCG: CGImage?
-            var previewBounds: CoverageGrid.BoundsWorld?
-            if let baked = self.scanner.bakeLockedFloor(cellSize: 0.05) {
-                previewCG = baked.grid.makeCGImage(theme: .blueToGreen, showSubtleGrid: true)
-                previewBounds = baked.grid.worldBounds
-            }
-            self.onScanSnapshot?(FloorScanSnapshot(
-                floorY: est.floorY,
-                areaM2: est.areaM2,
-                usedLiDAR: est.usedLiDAR,
-                previewGridImage: previewCG,
-                previewBounds: previewBounds
-            ))
-        }
-    }
-
-    private func extractFloorVertices(from geometry: ARMeshGeometry, transform: simd_float4x4) -> [SIMD3<Float>] {
-        let vertices = geometry.vertices
-        let faces = geometry.faces
-        let classification = geometry.classification
-
-        guard faces.count > 0, faces.indexCountPerPrimitive == 3 else { return [] }
-        let vBase = vertices.buffer.contents()
-        let fBase = faces.buffer.contents()
-        let cBase = classification?.buffer.contents()
-        let floorRaw = ARMeshClassification.floor.rawValue
-
-        var out: [SIMD3<Float>] = []
-        out.reserveCapacity(min(2048, faces.count))
-
-        // Stride lightly across huge dense meshes so scanning stays effortless.
-        let step = max(1, faces.count / 1200)
-        for fi in Swift.stride(from: 0, to: faces.count, by: step) {
-            if let classification, let cBase {
-                let cVal = cBase.advanced(by: classification.offset + fi * classification.stride)
-                    .assumingMemoryBound(to: UInt8.self).pointee
-                if cVal != floorRaw { continue }
-            }
-
-            let faceByteOffset = fi * faces.indexCountPerPrimitive * faces.bytesPerIndex
-            let idx0 = readIndex(fBase, offset: faceByteOffset, bytesPerIndex: faces.bytesPerIndex)
-            let idx1 = readIndex(fBase, offset: faceByteOffset + faces.bytesPerIndex, bytesPerIndex: faces.bytesPerIndex)
-            let idx2 = readIndex(fBase, offset: faceByteOffset + 2 * faces.bytesPerIndex, bytesPerIndex: faces.bytesPerIndex)
-
-            let v0 = readVertex(vBase, source: vertices, index: idx0)
-            let v1 = readVertex(vBase, source: vertices, index: idx1)
-            let v2 = readVertex(vBase, source: vertices, index: idx2)
-
-            // Fallback normal check when classification isn't available (plain `.mesh` mode): keep only flat horizontal upward surfaces.
-            if classification == nil {
-                let n = simd_normalize(simd_cross(v1 - v0, v2 - v0))
-                let worldN = simd_normalize(SIMD3<Float>(
-                    transform.columns.0.x * n.x + transform.columns.1.x * n.y + transform.columns.2.x * n.z,
-                    transform.columns.0.y * n.x + transform.columns.1.y * n.y + transform.columns.2.y * n.z,
-                    transform.columns.0.z * n.x + transform.columns.1.z * n.y + transform.columns.2.z * n.z
-                ))
-                if worldN.y < 0.90 { continue }
-            }
-
-            let centroidLocal = (v0 + v1 + v2) / 3.0
-            let w0 = transform * SIMD4<Float>(v0.x, v0.y, v0.z, 1.0)
-            let w1 = transform * SIMD4<Float>(v1.x, v1.y, v1.z, 1.0)
-            let w2 = transform * SIMD4<Float>(v2.x, v2.y, v2.z, 1.0)
-            let wc = transform * SIMD4<Float>(centroidLocal.x, centroidLocal.y, centroidLocal.z, 1.0)
-
-            out.append(SIMD3<Float>(w0.x, w0.y, w0.z))
-            out.append(SIMD3<Float>(w1.x, w1.y, w1.z))
-            out.append(SIMD3<Float>(w2.x, w2.y, w2.z))
-            out.append(SIMD3<Float>(wc.x, wc.y, wc.z))
-        }
-        return out
-    }
-
-    @inline(__always)
-    private func readIndex(_ base: UnsafeMutableRawPointer, offset: Int, bytesPerIndex: Int) -> Int {
-        if bytesPerIndex == 4 {
-            return Int(base.advanced(by: offset).assumingMemoryBound(to: UInt32.self).pointee)
-        } else {
-            return Int(base.advanced(by: offset).assumingMemoryBound(to: UInt16.self).pointee)
-        }
-    }
-
-    @inline(__always)
-    private func readVertex(_ base: UnsafeMutableRawPointer, source: ARGeometrySource, index: Int) -> SIMD3<Float> {
-        base.advanced(by: source.offset + index * source.stride)
-            .assumingMemoryBound(to: SIMD3<Float>.self).pointee
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -255,146 +74,128 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
         let mode = self.trackingMode
         let paused = self.isPaused
         let floorY = self.lockedFloorY
-        let bounds = self.lockedBounds
-        let mask = self.lockedMask
-        let mw = self.lockedMaskWidth
-        let mh = self.lockedMaskHeight
-        let mcs = self.lockedMaskCellSize
         let fp = self.footprint
-        let busy = self.isBusyTracking
+        let vpSize = self.viewportSize
         stateLock.unlock()
 
-        guard currentStage == .vacuuming || currentStage == .configuringHead else { return }
-        let camTransform = frame.camera.transform
+        guard currentStage == .vacuuming, !paused else { return }
         let ts = frame.timestamp
+        guard ts - lastEmit >= 0.032 else { return } // ~30 Hz tracking
+        lastEmit = ts
 
-        // Compute fast analytic center-ray intersection with the locked floor plane (used by Aim & Wand modes).
+        let camTransform = frame.camera.transform
+
+        // Fast analytic center-ray intersection with `y = floorY` for Aim/Wand modes.
         var reticlePt: FloorPoint?
         if let floorY {
             let origin = SIMD3<Float>(camTransform.columns.3.x, camTransform.columns.3.y, camTransform.columns.3.z)
             let forward = -SIMD3<Float>(camTransform.columns.2.x, camTransform.columns.2.y, camTransform.columns.2.z)
-            if forward.y < -0.05 {
-                let t = (floorY - origin.y) / forward.y
-                if t > 0.12 && t < 5.0 {
-                    let hit = origin + forward * t
-                    reticlePt = FloorPoint(hit.x, hit.z)
-                }
-            }
+            reticlePt = BoxGeometryProjector.intersectFloor(origin: origin, direction: forward, floorY: floorY, minDistance: 0.12, maxDistance: 5.0)
         }
 
-        // In Auto LiDAR mode while actively vacuuming, run depth-based cluster + 2D PCA tracker at ~15 Hz.
-        if currentStage == .vacuuming,
-           mode == .autoLiDAR,
-           !paused,
-           let floorY,
-           let bounds,
-           !mask.isEmpty,
-           !busy,
-           (ts - lastTrackEmit >= 0.06),
-           let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
-
-            lastTrackEmit = ts
-            stateLock.lock()
-            isBusyTracking = true
-            stateLock.unlock()
-
-            let depthBuf = depthData.depthMap
-            let confBuf = depthData.confidenceMap
-            let colorBuf = frame.capturedImage
-            let intrinsics = frame.camera.intrinsics
-            let resolution = frame.camera.imageResolution
-
-            // Delegate runs on `bridge.queue`, so run tracking synchronously to release `ARFrame` immediately.
-            let detection = self.tracker.processFrame(
-                depthBuffer: depthBuf,
-                confidenceBuffer: confBuf,
-                colorBuffer: colorBuf,
+        if mode == .boxTrack, let floorY {
+            let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth
+            let detection = tracker.processFrame(
+                colorBuffer: frame.capturedImage,
+                depthBuffer: depthData?.depthMap,
+                confidenceBuffer: depthData?.confidenceMap,
                 cameraTransform: camTransform,
-                intrinsics: intrinsics,
-                imageResolution: resolution,
+                intrinsics: frame.camera.intrinsics,
+                imageResolution: frame.camera.imageResolution,
                 floorY: floorY,
-                gridBounds: bounds,
-                floorMask: mask,
-                maskWidth: mw,
-                maskHeight: mh,
-                maskCellSize: mcs,
                 footprint: fp,
                 timestamp: ts
             )
-            self.stateLock.lock()
-            self.isBusyTracking = false
-            self.stateLock.unlock()
-
-            self.onFramePose?(FramePoseUpdate(
+            var screenRect: CGRect?
+            if let raw = detection?.trackedRawImageRect, vpSize.width > 1, vpSize.height > 1 {
+                let displayTx = frame.camera.displayTransform(for: .portrait, viewportSize: vpSize)
+                screenRect = BoxGeometryProjector.mapNormalizedRect(raw, using: displayTx)
+            }
+            onFramePose?(FramePoseUpdate(
                 cameraTransform: camTransform,
                 timestamp: ts,
                 detection: detection,
+                screenRectNormalized: screenRect,
                 reticleFloorPoint: reticlePt
             ))
         } else {
-            // Emit lightweight camera-ray update for Aim Reticle / Wand Mount / Preview at ~30 Hz.
-            if ts - lastTrackEmit >= 0.03 {
-                lastTrackEmit = ts
-                onFramePose?(FramePoseUpdate(
-                    cameraTransform: camTransform,
-                    timestamp: ts,
-                    detection: nil,
-                    reticleFloorPoint: reticlePt
-                ))
-            }
+            onFramePose?(FramePoseUpdate(
+                cameraTransform: camTransform,
+                timestamp: ts,
+                detection: nil,
+                screenRectNormalized: nil,
+                reticleFloorPoint: reticlePt
+            ))
         }
     }
 }
 
-/// Central `@MainActor` controller for VacTrace AR: manages ARKit session lifecycle,
-/// RealityKit blue→green dynamic floor overlay, 3D head footprint ghost, coverage engine,
-/// tracking modes, photo configuration, and session timer.
+/// Central `@MainActor` controller owning the single shared `ARSession` across both
+/// Apple `RoomPlan` scanning (clean architectural walls + bed/sofa cutouts) and
+/// RealityKit vacuum coverage rendering (fixed premultiplied translucent blue → clear overlay).
 @MainActor
 public final class ARSessionManager: ObservableObject {
-    @Published public var stage: AppStage = .scanningFloor
-    @Published public var footprint: HeadFootprint = HeadFootprint()
-    @Published public var headCutoutImage: UIImage?
-    @Published public var photoWarning: String?
-    @Published public var isProcessingPhoto: Bool = false
+    public let arSession = ARSession()
 
-    @Published public var theme: CoverageTheme = .blueToGreen {
+    @Published public var stage: AppStage = .scanningFloor
+    @Published public var footprint: HeadFootprint = HeadFootprint(
+        name: "Swivel Head",
+        widthMeters: 0.28,
+        depthMeters: 0.105,
+        suctionWidthRatio: 0.94,
+        suctionDepthRatio: 1.0,
+        shapeKind: .trapezoidNozzle
+    )
+
+    /// Default: crystal-clear translucent blue (~29%) that disappears completely once vacuumed!
+    @Published public var theme: CoverageTheme = .blueToClear {
         didSet {
             forceTextureRefresh()
             refreshMinimap()
         }
     }
-    @Published public var trackingMode: TrackingMode = .autoLiDAR {
+    @Published public var trackingMode: TrackingMode = .boxTrack {
         didSet {
             syncBridgeConfig()
             coverageGrid?.breakStroke()
+            trackedScreenRect = nil
             diagnostics = .idle
         }
     }
     @Published public var yawControlMode: YawControlMode = .autoTravel
     @Published public var manualYawDegrees: Float = 0
-    @Published public var swivelResponsiveness: Float = 0.65
+    @Published public var swivelResponsiveness: Float = 0.70
     @Published public var showSubtleGrid: Bool = true {
         didSet {
             forceTextureRefresh()
             refreshMinimap()
         }
     }
+    @Published public var excludeTablesAndChairs: Bool = false {
+        didSet {
+            rebuildFloorFromCache()
+        }
+    }
     @Published public var isPaused: Bool = false {
         didSet {
             syncBridgeConfig()
-            if isPaused {
-                coverageGrid?.breakStroke()
-            }
+            if isPaused { coverageGrid?.breakStroke() }
         }
     }
 
-    // Scanning feedback
-    @Published public var detectedFloorAreaM2: Double = 0
-    @Published public var hasDetectedFloor: Bool = false
-    @Published public var usingLiDARMesh: Bool = false
+    // RoomPlan scan state
+    @Published public var supportsRoomPlan: Bool = false
     @Published public var supportsLiDAR: Bool = false
-    @Published public var supportsSceneDepth: Bool = false
+    @Published public var isFinalizingScan: Bool = false
+    @Published public var scannedWallCount: Int = 0
+    @Published public var scannedObstacleNames: [String] = []
+    @Published public var roomPlanScanTrigger: Int = 0
+    @Published public var roomPlanFinishTrigger: Int = 0
     @Published public var sessionError: String?
+
+    // Box calibration & live tracking feedback
+    @Published public var trackedScreenRect: CGRect?
+    @Published public var boxCalibrationWarning: String?
 
     // Vacuuming feedback
     @Published public var stats: VacuumStats = .empty
@@ -403,7 +204,10 @@ public final class ARSessionManager: ObservableObject {
     @Published public var currentHeadPose: HeadPose2D?
 
     public private(set) var coverageGrid: CoverageGrid?
-    public private(set) var lockedFloorY: Float = 0
+    public private(set) var lockedFloorY: Float = -1.1
+    private var cachedFloors: [RoomFloorBoundary] = []
+    private var cachedObstacles: [RoomObstacleFootprint] = []
+    private var latestViewportSize = CGSize(width: 390, height: 844)
 
     private weak var arView: ARView?
     private let bridge = ARFrameBridge()
@@ -411,8 +215,6 @@ public final class ARSessionManager: ObservableObject {
     private let worldAnchor = AnchorEntity(world: .zero)
     private var floorOverlayEntity: ModelEntity?
     private var floorTexture: TextureResource?
-    private var scanPreviewEntity: ModelEntity?
-    private var scanPreviewTexture: TextureResource?
     private var headGhostEntity: ModelEntity?
     private var headInnerEntity: ModelEntity?
     private var headArrowEntity: ModelEntity?
@@ -429,20 +231,10 @@ public final class ARSessionManager: ObservableObject {
     private var currentWandYaw: Float = 0
 
     public init() {
+        self.supportsRoomPlan = RoomCaptureSession.isSupported
         self.supportsLiDAR = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) ||
             ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
-        self.supportsSceneDepth = ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) ||
-            ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
 
-        if !supportsLiDAR || !supportsSceneDepth {
-            self.trackingMode = .aimReticle
-        }
-
-        bridge.onScanSnapshot = { [weak self] snapshot in
-            Task { @MainActor in
-                self?.handleScanSnapshot(snapshot)
-            }
-        }
         bridge.onFramePose = { [weak self] update in
             Task { @MainActor in
                 self?.handleFramePose(update)
@@ -455,133 +247,143 @@ public final class ARSessionManager: ObservableObject {
         }
     }
 
-    public func attach(arView: ARView) {
-        self.arView = arView
-        arView.session.delegateQueue = bridge.queue
-        arView.session.delegate = bridge
-        arView.environment.background = .cameraFeed()
-        arView.scene.anchors.append(worldAnchor)
-        startARSession()
+    // MARK: - RoomPlan Stage 1
+
+    public func updateLiveRoomPlanStats(walls: Int, obstacles: [String]) {
+        scannedWallCount = walls
+        scannedObstacleNames = obstacles
+    }
+
+    public func requestFinishRoomPlanScan() {
+        isFinalizingScan = true
+        sessionError = nil
+        roomPlanFinishTrigger += 1
+    }
+
+    /// Called once `RoomCaptureSession` ends with `CapturedRoomData` (while `arSession` stays running!).
+    public func handleRoomPlanFinished(data: CapturedRoomData?, error: String?) {
+        if let error, data == nil {
+            isFinalizingScan = false
+            sessionError = error
+            return
+        }
+
+        Task {
+            do {
+                guard let data else {
+                    throw NSError(domain: "VacTraceAR", code: 1, userInfo: [NSLocalizedDescriptionKey: "No room scan data captured yet."])
+                }
+                let builder = RoomBuilder(options: [.beautifyObjects])
+                let room = try await builder.capturedRoom(from: data)
+                let extracted = RoomPlanFloorBuilder.extract(from: room)
+
+                await MainActor.run {
+                    self.isFinalizingScan = false
+                    self.cachedFloors = extracted.floors
+                    self.cachedObstacles = extracted.obstacles
+                    self.scannedWallCount = room.walls.count
+                    self.scannedObstacleNames = extracted.obstacles
+                        .filter { $0.bottomY <= (extracted.floors.first?.floorY ?? 0) + RoomPlanFloorBuilder.maxFloorStandingBaseOffset }
+                        .map(\.label)
+
+                    guard let locked = RoomPlanFloorBuilder.bake(
+                        floors: extracted.floors,
+                        obstacles: extracted.obstacles,
+                        excludeMovableTablesAndChairs: self.excludeTablesAndChairs,
+                        cellSize: 0.02
+                    ) else {
+                        self.sessionError = "Couldn't extract a floor from the scan. Try panning lower around the floor and hit Finish again."
+                        return
+                    }
+                    self.transitionToDrawingBox(with: locked, preserveWorldOrigin: true)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isFinalizingScan = false
+                    self.sessionError = "RoomPlan processing error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Non-LiDAR / Simulator demo floor — includes a clean virtual bed cutout so you can verify
+    /// that lines stay outside the bed and that the translucent blue floor disappears as you vacuum!
+    public func startDemoFloor() {
+        let demoFloor = RoomFloorBoundary(
+            polygon: [
+                FloorPoint(-1.6, -1.6),
+                FloorPoint(1.6, -1.6),
+                FloorPoint(1.6, 1.6),
+                FloorPoint(-1.6, 1.6)
+            ],
+            floorY: -1.1
+        )
+        // Virtual bed in the back-right corner (cleanly cut out of the blue floor!)
+        let demoBed = RoomObstacleFootprint(
+            label: "Bed",
+            polygon: [
+                FloorPoint(0.15, -1.55),
+                FloorPoint(1.55, -1.55),
+                FloorPoint(1.55, -0.25),
+                FloorPoint(0.15, -0.25)
+            ],
+            bottomY: -1.1,
+            topY: -0.55,
+            isMovableDining: false
+        )
+        cachedFloors = [demoFloor]
+        cachedObstacles = [demoBed]
+        scannedWallCount = 4
+        scannedObstacleNames = ["Bed"]
+
+        if let locked = RoomPlanFloorBuilder.bake(
+            floors: cachedFloors,
+            obstacles: cachedObstacles,
+            excludeMovableTablesAndChairs: excludeTablesAndChairs,
+            cellSize: 0.02
+        ) {
+            trackingMode = .manualTest
+            transitionToDrawingBox(with: locked, preserveWorldOrigin: false)
+        }
+    }
+
+    private func rebuildFloorFromCache() {
+        guard !cachedFloors.isEmpty,
+              let locked = RoomPlanFloorBuilder.bake(
+                  floors: cachedFloors,
+                  obstacles: cachedObstacles,
+                  excludeMovableTablesAndChairs: excludeTablesAndChairs,
+                  cellSize: 0.02
+              ) else { return }
+        lockedFloorY = locked.floorY
+        coverageGrid = locked.grid
+        setupFloorOverlayEntity(grid: locked.grid, floorY: locked.floorY)
+        stats = locked.grid.stats(elapsedSeconds: accumulatedElapsed)
+        refreshMinimap()
         syncBridgeConfig()
     }
 
-    private func startARSession() {
-        guard let arView else { return }
+    private func transitionToDrawingBox(with locked: LockedFloorData, preserveWorldOrigin: Bool) {
+        lockedFloorY = locked.floorY
+        coverageGrid = locked.grid
         sessionError = nil
+        boxCalibrationWarning = nil
+        trackedScreenRect = nil
+
+        // Take ownership of `arSession.delegate` now that RoomPlan has stopped.
+        arSession.delegateQueue = bridge.queue
+        arSession.delegate = bridge
+
+        // Resume ARWorldTracking with depth semantics WITHOUT resetting tracking so RoomPlan coords stay locked!
         let config = ARWorldTrackingConfiguration()
         config.planeDetection = [.horizontal]
-        config.environmentTexturing = .automatic
-
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-            config.sceneReconstruction = .meshWithClassification
-        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            config.sceneReconstruction = .mesh
-        }
-
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
             config.frameSemantics.insert(.smoothedSceneDepth)
         } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
         }
-
-        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
-    }
-
-    public func syncBridgeConfig() {
-        bridge.configure(
-            stage: stage,
-            trackingMode: trackingMode,
-            isPaused: isPaused,
-            footprint: footprint
-        )
-    }
-
-    public func updateFootprint(_ newFootprint: HeadFootprint) {
-        footprint = newFootprint
-        syncBridgeConfig()
-        rebuildHeadGhostMesh()
-    }
-
-    // MARK: - Stage 1: Scanning
-
-    private func handleScanSnapshot(_ snap: FloorScanSnapshot) {
-        guard stage == .scanningFloor else { return }
-        detectedFloorAreaM2 = snap.areaM2
-        hasDetectedFloor = snap.floorY != nil && snap.areaM2 >= 0.25
-        usingLiDARMesh = snap.usedLiDAR
-
-        if let floorY = snap.floorY,
-           let bounds = snap.previewBounds,
-           let cg = snap.previewGridImage {
-            updateScanPreviewEntity(floorY: floorY, bounds: bounds, cgImage: cg)
-        }
-    }
-
-    private func updateScanPreviewEntity(floorY: Float, bounds: CoverageGrid.BoundsWorld, cgImage: CGImage) {
-        let w = max(0.2, bounds.widthMeters)
-        let d = max(0.2, bounds.depthMeters)
-        let mesh = MeshResource.generatePlane(width: w, depth: d)
-
-        do {
-            if let existingTex = scanPreviewTexture {
-                try existingTex.replace(withImage: cgImage, options: .init(semantic: .color))
-            } else {
-                scanPreviewTexture = try TextureResource.generate(from: cgImage, options: .init(semantic: .color))
-            }
-            var mat = makeUnlitMaterial()
-            if let tex = scanPreviewTexture {
-                mat.color = .init(tint: .white.withAlphaComponent(0.75), texture: .init(tex))
-            }
-            mat.blending = .transparent(opacity: .init(floatLiteral: 0.72))
-
-            if let entity = scanPreviewEntity {
-                entity.model?.mesh = mesh
-                entity.model?.materials = [mat]
-                entity.position = SIMD3<Float>(bounds.centerX, floorY + 0.004, bounds.centerZ)
-            } else {
-                let entity = ModelEntity(mesh: mesh, materials: [mat])
-                entity.position = SIMD3<Float>(bounds.centerX, floorY + 0.004, bounds.centerZ)
-                worldAnchor.addChild(entity)
-                scanPreviewEntity = entity
-            }
-        } catch {
-            // Silently ignore transient texture error on preview tick
-        }
-    }
-
-    /// Locks the scanned room floor and proceeds to vacuum head setup.
-    public func lockFloorAndContinue() {
-        let baked = bridge.scanner.bakeLockedFloor(cellSize: 0.02)
-        guard let locked = baked else {
-            // Simulator / quick-test fallback: create a 3m × 3m virtual floor in front of camera.
-            let demoGrid = CoverageGrid.rectangular(minX: -1.5, minZ: -1.5, widthMeters: 3.0, depthMeters: 3.0, cellSize: 0.02)
-            let demoLocked = LockedFloorData(floorY: -1.1, grid: demoGrid, estimatedAreaM2: 9.0, usedLiDARMesh: false)
-            applyLockedFloor(demoLocked)
-            return
-        }
-        applyLockedFloor(locked)
-    }
-
-    /// Explicit demo floor mode so the user can test every edge case (90° thin slice, diagonal, pivot) without scanning a room.
-    public func startDemoFloor() {
-        let grid = CoverageGrid.rectangular(minX: -1.4, minZ: -1.2, widthMeters: 2.8, depthMeters: 2.4, cellSize: 0.02)
-        let locked = LockedFloorData(floorY: -1.0, grid: grid, estimatedAreaM2: 6.72, usedLiDARMesh: false)
-        applyLockedFloor(locked)
-        trackingMode = .manualTest
-        stage = .configuringHead
-        syncBridgeConfig()
-    }
-
-    private func applyLockedFloor(_ locked: LockedFloorData) {
-        lockedFloorY = locked.floorY
-        coverageGrid = locked.grid
-        usingLiDARMesh = locked.usedLiDARMesh
-        detectedFloorAreaM2 = locked.estimatedAreaM2
-        bridge.setLockedFloor(locked)
-
-        scanPreviewEntity?.removeFromParent()
-        scanPreviewEntity = nil
-        scanPreviewTexture = nil
+        let options: ARSession.RunOptions = preserveWorldOrigin ? [] : [.resetTracking, .removeExistingAnchors]
+        arSession.run(config, options: options)
 
         setupFloorOverlayEntity(grid: locked.grid, floorY: locked.floorY)
         rebuildHeadGhostMesh()
@@ -589,56 +391,156 @@ public final class ARSessionManager: ObservableObject {
         refreshMinimap()
 
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        stage = .configuringHead
+        stage = .drawingHeadBox
         syncBridgeConfig()
     }
 
-    // MARK: - Stage 2: Head Photo Setup
+    // MARK: - RealityKit View Attachment
 
-    public func processHeadPhoto(data: Data) {
-        isProcessingPhoto = true
-        photoWarning = nil
-        Task {
-            let result = await HeadPhotoProcessor.process(imageData: data)
-            await MainActor.run {
-                self.isProcessingPhoto = false
-                guard let result else {
-                    self.photoWarning = "Could not isolate the vacuum head. Try a clearer photo or pick a preset shape."
-                    return
-                }
-                self.headCutoutImage = UIImage(data: result.cutoutPNGData)
-                var updated = self.footprint
-                updated.normalizedSilhouette = result.normalizedSilhouette
-                updated.dominantColorRGB = result.dominantColorRGB
+    public func attach(arView: ARView) {
+        self.arView = arView
+        arView.automaticallyConfigureSession = false
+        arView.session = arSession
+        arView.environment.background = .cameraFeed()
+        arView.scene.anchors.append(worldAnchor)
 
-                if result.likelyAngledPhoto {
-                    // For 3/4 angled product shots (like a swivel head with the elbow sticking up),
-                    // recommend clean Swivel T-Head footprint so the neck doesn't inflate floor depth!
-                    updated.shapeKind = .trapezoidNozzle
-                    self.photoWarning = "Looks like a 3/4 angled photo — using Swivel T-Head footprint so the neck doesn't inflate depth. Adjust width/depth cm below or switch to Photo Cutout for top-down shots."
-                } else {
-                    updated.shapeKind = .photoSilhouette
-                    let estimatedDepth = max(0.03, min(0.30, updated.widthMeters / max(1.0, result.aspectWidthOverDepth)))
-                    updated.depthMeters = estimatedDepth
-                    self.photoWarning = result.usedVisionMask ? nil : "Used background color cutout — verify the silhouette preview below."
-                }
-                self.updateFootprint(updated)
+        // Ensure delegate is wired if jumping straight in from demo/non-RoomPlan path.
+        arSession.delegateQueue = bridge.queue
+        arSession.delegate = bridge
+
+        if let grid = coverageGrid {
+            setupFloorOverlayEntity(grid: grid, floorY: lockedFloorY)
+            rebuildHeadGhostMesh()
+        }
+        if arView.bounds.width > 1 {
+            latestViewportSize = arView.bounds.size
+        }
+        syncBridgeConfig()
+    }
+
+    public func updateViewportSize(_ size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        latestViewportSize = size
+        syncBridgeConfig()
+    }
+
+    public func syncBridgeConfig() {
+        bridge.configure(
+            stage: stage,
+            trackingMode: trackingMode,
+            isPaused: isPaused,
+            footprint: footprint,
+            lockedFloorY: lockedFloorY,
+            viewportSize: latestViewportSize
+        )
+    }
+
+    // MARK: - Stage 2: Draw-a-Box Ground-Plane Calibration
+
+    /// Live-measures the real-world dimensions `(width × depth cm)` of a screen box drawn over
+    /// the vacuum head by raycasting all 4 corners onto the locked `y = lockedFloorY` floor plane.
+    public func measureBoxOnFloor(screenRect: CGRect, viewSize: CGSize) -> BoxCalibrationResult? {
+        guard let arView, viewSize.width > 1, viewSize.height > 1 else { return nil }
+        guard screenRect.width >= 18, screenRect.height >= 18 else { return nil }
+
+        let corners = [
+            CGPoint(x: screenRect.minX, y: screenRect.minY),
+            CGPoint(x: screenRect.maxX, y: screenRect.minY),
+            CGPoint(x: screenRect.maxX, y: screenRect.maxY),
+            CGPoint(x: screenRect.minX, y: screenRect.maxY)
+        ]
+
+        var hits: [FloorPoint] = []
+        hits.reserveCapacity(4)
+        for pt in corners {
+            guard let ray = arView.ray(through: pt),
+                  let hit = BoxGeometryProjector.intersectFloor(origin: ray.origin, direction: ray.direction, floorY: lockedFloorY) else {
+                return nil
             }
+            hits.append(hit)
+        }
+
+        guard let m = BoxGeometryProjector.measureFootprint(
+            topLeft: hits[0],
+            topRight: hits[1],
+            bottomRight: hits[2],
+            bottomLeft: hits[3]
+        ) else { return nil }
+
+        let nx = Float(screenRect.minX / viewSize.width)
+        let ny = Float(screenRect.minY / viewSize.height)
+        let nw = Float(screenRect.width / viewSize.width)
+        let nh = Float(screenRect.height / viewSize.height)
+
+        return BoxCalibrationResult(
+            center: m.center,
+            widthMeters: m.widthMeters,
+            depthMeters: m.depthMeters,
+            yawRadians: m.yawRadians,
+            normalizedScreenRect: [nx, ny, nw, nh]
+        )
+    }
+
+    /// Locks the user-drawn box: sets exact real-world head size, seeds Vision `VNTrackObjectRequest`,
+    /// and starts vacuuming immediately!
+    public func confirmHeadBoxAndStart(screenRect: CGRect, viewSize: CGSize) {
+        latestViewportSize = viewSize
+        boxCalibrationWarning = nil
+
+        if let measurement = measureBoxOnFloor(screenRect: screenRect, viewSize: viewSize),
+           let frame = arSession.currentFrame {
+            var fp = footprint
+            fp.name = "Tracked Head"
+            fp.widthMeters = measurement.widthMeters
+            fp.depthMeters = measurement.depthMeters
+            fp.shapeKind = .trapezoidNozzle
+            footprint = fp
+            rebuildHeadGhostMesh()
+
+            // Convert screen portrait rect -> raw camera image rect -> Vision bottom-left rect (`orientation: .up`).
+            let normScreen = CGRect(
+                x: screenRect.minX / viewSize.width,
+                y: screenRect.minY / viewSize.height,
+                width: screenRect.width / viewSize.width,
+                height: screenRect.height / viewSize.height
+            )
+            let invDisplay = frame.camera.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
+            let rawRect = BoxGeometryProjector.mapNormalizedRect(normScreen, using: invDisplay)
+            let visionRect = BoxGeometryProjector.rawTopLeftToVisionBottomLeft(rawRect)
+
+            let startPose = HeadPose2D(
+                center: measurement.center,
+                yawRadians: measurement.yawRadians,
+                elevationMeters: 0,
+                confidence: 1.0,
+                timestamp: frame.timestamp
+            )
+            bridge.seedBox(visionRect: visionRect, initialPose: startPose)
+            trackedScreenRect = normScreen
+            trackingMode = .boxTrack
+            beginVacuumSession(initialPose: startPose)
+        } else {
+            // Friendly fallback when pointing above horizon or running in Simulator without camera feed.
+            boxCalibrationWarning = "Couldn't project box corners onto the floor — aim down at the vacuum head on the floor, or use Manual / Demo mode."
         }
     }
 
-    public func applyPreset(_ preset: HeadPreset) {
-        var updated = footprint
-        updated.name = preset.name
-        updated.widthMeters = preset.widthCm / 100.0
-        updated.depthMeters = preset.depthCm / 100.0
-        updated.suctionWidthRatio = preset.suctionWidthRatio
-        updated.shapeKind = preset.shape
-        updateFootprint(updated)
+    public func startManualWithoutBox() {
+        trackingMode = .manualTest
+        beginVacuumSession(initialPose: nil)
     }
 
-    public func startVacuuming() {
-        guard coverageGrid != nil else { return }
+    public func reopenDrawBox() {
+        isPaused = true
+        trackedScreenRect = nil
+        bridge.resetTracker()
+        coverageGrid?.breakStroke()
+        stage = .drawingHeadBox
+        syncBridgeConfig()
+    }
+
+    private func beginVacuumSession(initialPose: HeadPose2D?) {
+        guard let grid = coverageGrid else { return }
         stage = .vacuuming
         isPaused = false
         accumulatedElapsed = 0
@@ -647,11 +549,12 @@ public final class ARSessionManager: ObservableObject {
         lastAimCenter = nil
         lastWandCenter = nil
         diagnostics = .idle
-        coverageGrid?.breakStroke()
+        grid.breakStroke()
         syncBridgeConfig()
 
-        // Seed manual test head at floor center so it's immediately visible!
-        if trackingMode == .manualTest, let grid = coverageGrid {
+        if let initialPose {
+            applyActivePose(initialPose, paint: true, diagText: "Box Locked · \(Int(round(footprint.widthMeters * 100)))×\(Int(round(footprint.depthMeters * 100))) cm")
+        } else if trackingMode == .manualTest {
             let b = grid.worldBounds
             let startPose = HeadPose2D(
                 center: FloorPoint(b.centerX, b.centerZ),
@@ -679,6 +582,7 @@ public final class ARSessionManager: ObservableObject {
         vacuumStartDate = nil
         timer?.invalidate()
         timer = nil
+        trackedScreenRect = nil
         if let grid = coverageGrid {
             stats = grid.stats(elapsedSeconds: accumulatedElapsed)
         }
@@ -718,38 +622,37 @@ public final class ARSessionManager: ObservableObject {
         vacuumStartDate = nil
         accumulatedElapsed = 0
         coverageGrid = nil
+        cachedFloors = []
+        cachedObstacles = []
+        scannedWallCount = 0
+        scannedObstacleNames = []
         stats = .empty
         minimapImage = nil
         currentHeadPose = nil
-        hasDetectedFloor = false
-        detectedFloorAreaM2 = 0
+        trackedScreenRect = nil
         diagnostics = .idle
+        sessionError = nil
+        isFinalizingScan = false
 
         floorOverlayEntity?.removeFromParent()
         floorOverlayEntity = nil
         floorTexture = nil
-        scanPreviewEntity?.removeFromParent()
-        scanPreviewEntity = nil
-        scanPreviewTexture = nil
         headGhostEntity?.removeFromParent()
         headGhostEntity = nil
         headInnerEntity = nil
         headArrowEntity = nil
 
-        bridge.resetScanner()
+        bridge.resetTracker()
+        // Detach our bridge delegate before RoomCaptureView restarts.
+        arSession.delegate = nil
+        arSession.pause()
         stage = .scanningFloor
-        syncBridgeConfig()
-        startARSession()
+        roomPlanScanTrigger += 1
     }
 
     private func tickTimer() {
         guard stage == .vacuuming, let grid = coverageGrid else { return }
-        let elapsed: TimeInterval
-        if let start = vacuumStartDate, !isPaused {
-            elapsed = accumulatedElapsed + Date().timeIntervalSince(start)
-        } else {
-            elapsed = accumulatedElapsed
-        }
+        let elapsed = accumulatedElapsed + (isPaused ? 0 : (vacuumStartDate.map { Date().timeIntervalSince($0) } ?? 0))
         stats = grid.stats(elapsedSeconds: elapsed)
         let pct = Int(stats.coveragePercent)
         for milestone in [50, 75, 90, 98] where pct >= milestone && lastReportedMilestone < milestone {
@@ -774,21 +677,21 @@ public final class ARSessionManager: ObservableObject {
     // MARK: - Frame Handling & Tracking Modes
 
     private func handleFramePose(_ update: FramePoseUpdate) {
-        guard stage == .vacuuming, let grid = coverageGrid else { return }
-        guard !isPaused else { return }
+        guard stage == .vacuuming, let grid = coverageGrid, !isPaused else { return }
 
         switch trackingMode {
-        case .autoLiDAR:
+        case .boxTrack:
             if let det = update.detection {
+                trackedScreenRect = update.screenRectNormalized
                 let wasLocked = diagnostics.isLocked
-                diagnostics = det.diagnostics
                 if det.diagnostics.isLocked && !wasLocked {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
-                applyActivePose(det.pose, paint: !det.diagnostics.isLifted, diagText: det.diagnostics.statusText)
+                applyActivePose(det.pose, paint: grid.isFloor(at: det.pose.center) || true, diagText: det.diagnostics.statusText)
             } else {
+                trackedScreenRect = nil
                 diagnostics = TrackingDiagnostics(
-                    statusText: "Searching — point at vacuum head or tap it",
+                    statusText: "Lost box — tap Redraw Box",
                     isLocked: false,
                     isLifted: false,
                     confidence: 0,
@@ -799,6 +702,7 @@ public final class ARSessionManager: ObservableObject {
             }
 
         case .aimReticle:
+            trackedScreenRect = nil
             guard let pt = update.reticleFloorPoint else {
                 diagnostics = TrackingDiagnostics(
                     statusText: "Aim down at the floor",
@@ -831,11 +735,10 @@ public final class ARSessionManager: ObservableObject {
             lastAimCenter = pt
 
             let pose = HeadPose2D(center: pt, yawRadians: yaw, elevationMeters: 0, confidence: 0.95, timestamp: update.timestamp)
-            let deg = Int(round(yaw * 180 / .pi))
-            applyActivePose(pose, paint: grid.isFloor(at: pt), diagText: "Aim Reticle · \(deg)°")
+            applyActivePose(pose, paint: grid.isFloor(at: pt), diagText: "Aim · \(Int(round(yaw * 180 / .pi)))°")
 
         case .wandMount:
-            // Project phone's handle axis (`-Y` in phone portrait coordinates down the vacuum wand) to floor plane `y = lockedFloorY`.
+            trackedScreenRect = nil
             let origin = SIMD3<Float>(
                 update.cameraTransform.columns.3.x,
                 update.cameraTransform.columns.3.y,
@@ -851,11 +754,7 @@ public final class ARSessionManager: ObservableObject {
                 update.cameraTransform.columns.2.y,
                 update.cameraTransform.columns.2.z
             )
-            guard rayDir.y < -0.1 else { return }
-            let t = (lockedFloorY - origin.y) / rayDir.y
-            guard t > 0.15 && t < 3.0 else { return }
-            let hit = origin + rayDir * t
-            let pt = FloorPoint(hit.x, hit.z)
+            guard let pt = BoxGeometryProjector.intersectFloor(origin: origin, direction: rayDir, floorY: lockedFloorY, minDistance: 0.15, maxDistance: 3.0) else { return }
             let wandYaw = extractPhoneFloorYaw(from: update.cameraTransform)
             currentWandYaw = SwivelKinematics.updateYaw(
                 currentYaw: currentWandYaw,
@@ -866,19 +765,15 @@ public final class ARSessionManager: ObservableObject {
             )
             lastWandCenter = pt
             let pose = HeadPose2D(center: pt, yawRadians: currentWandYaw, elevationMeters: 0, confidence: 1.0, timestamp: update.timestamp)
-            let deg = Int(round(currentWandYaw * 180 / .pi))
-            applyActivePose(pose, paint: true, diagText: "Wand Clip · \(deg)°")
+            applyActivePose(pose, paint: true, diagText: "Wand · \(Int(round(currentWandYaw * 180 / .pi)))°")
 
         case .manualTest:
-            break
+            trackedScreenRect = nil
         }
     }
 
     private func extractPhoneFloorYaw(from transform: simd_float4x4) -> Float {
-        // Camera right vector (`+X`) projected onto floor plane gives the brush bar orientation directly.
-        let rx = transform.columns.0.x
-        let rz = transform.columns.0.z
-        return atan2(rz, rx)
+        atan2(transform.columns.0.z, transform.columns.0.x)
     }
 
     private func applyActivePose(_ pose: HeadPose2D, paint: Bool, diagText: String) {
@@ -900,10 +795,9 @@ public final class ARSessionManager: ObservableObject {
             return
         }
 
-        let changed = grid.applyPose(pose, footprint: footprint)
-        if changed {
+        if grid.applyPose(pose, footprint: footprint) {
             let now = CACurrentMediaTime()
-            if now - lastTextureUpload >= 0.045 { // ~22 Hz smooth GPU updates
+            if now - lastTextureUpload >= 0.045 {
                 lastTextureUpload = now
                 uploadFloorTexture(grid: grid)
             }
@@ -918,22 +812,17 @@ public final class ARSessionManager: ObservableObject {
 
     // MARK: - Gestures & Manual Edge-Case Controls
 
-    /// Tapping the AR view in `Auto` mode raycasts to the floor and seeds the LiDAR tracker there.
     public func handleTap(at screenPoint: CGPoint) {
         guard stage == .vacuuming, let arView else { return }
-        if let result = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
-            let wp = result.worldTransform.columns.3
-            let pt = FloorPoint(wp.x, wp.z)
-            bridge.seedTracker(at: pt)
-            if trackingMode == .manualTest {
-                let pose = HeadPose2D(center: pt, yawRadians: manualYawDegrees * .pi / 180.0, elevationMeters: 0, confidence: 1, timestamp: CACurrentMediaTime())
-                applyActivePose(pose, paint: true, diagText: "Manual Test · \(Int(round(manualYawDegrees)))°")
-            }
+        if trackingMode == .manualTest,
+           let ray = arView.ray(through: screenPoint),
+           let pt = BoxGeometryProjector.intersectFloor(origin: ray.origin, direction: ray.direction, floorY: lockedFloorY) {
+            let pose = HeadPose2D(center: pt, yawRadians: manualYawDegrees * .pi / 180.0, elevationMeters: 0, confidence: 1, timestamp: CACurrentMediaTime())
+            applyActivePose(pose, paint: true, diagText: "Manual Test · \(Int(round(manualYawDegrees)))°")
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
 
-    /// Two-finger rotate gesture lets users twist head angle directly (awesome for diagonal / thin-slice edge cases).
     public func handleRotationGesture(deltaRadians: Float) {
         manualYawDegrees = PolygonMath.normalizeAngle((manualYawDegrees * .pi / 180.0) + deltaRadians) * 180.0 / .pi
         yawControlMode = .manualOffset
@@ -964,8 +853,7 @@ public final class ARSessionManager: ObservableObject {
         applyActivePose(pose, paint: !isPaused, diagText: "Manual Test · \(Int(round(manualYawDegrees)))°")
     }
 
-    /// Runs a quick visual demonstration of the 3 edge cases on the floor:
-    /// 1) straight forward (wide swath), 2) rotated 90° (thin slice), 3) diagonal 45° band!
+    /// Interpolated 3-case edge-case demo (wide forward, 90° thin slice, 45° diagonal) cleanly clipped outside bed/furniture!
     public func runEdgeCaseDemo() {
         guard let grid = coverageGrid else { return }
         let b = grid.worldBounds
@@ -989,12 +877,9 @@ public final class ARSessionManager: ObservableObject {
             return last
         }
 
-        // 1. Wide forward push (yaw = 0°, move along Z)
-        _ = demoLine(x: b.centerX - 0.65, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: 0, startTime: t0)
-        // 2. Sideways thin slice (yaw = 90°, move along Z)
-        _ = demoLine(x: b.centerX, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: .pi * 0.5, startTime: t0 + 1.0)
-        // 3. Diagonal 45° band (yaw = 45°, move along Z)
-        let endPose = demoLine(x: b.centerX + 0.65, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: .pi * 0.25, startTime: t0 + 2.0)
+        _ = demoLine(x: b.centerX - 0.70, zStart: cy + 0.85, zEnd: cy - 0.85, yaw: 0, startTime: t0)
+        _ = demoLine(x: b.centerX - 0.15, zStart: cy + 0.85, zEnd: cy - 0.85, yaw: .pi * 0.5, startTime: t0 + 1.0)
+        let endPose = demoLine(x: b.centerX + 0.45, zStart: cy + 0.95, zEnd: cy - 0.85, yaw: .pi * 0.25, startTime: t0 + 2.0)
 
         currentHeadPose = endPose
         updateHeadGhostTransform(pose: endPose, active: true)
@@ -1019,10 +904,11 @@ public final class ARSessionManager: ObservableObject {
             floorTexture = tex
             var mat = makeUnlitMaterial()
             mat.color = .init(tint: .white, texture: .init(tex))
+            // `CoverageGrid.renderRGBA` outputs true premultiplied alpha (~29% blue -> 0% clear/translucent green).
             mat.blending = .transparent(opacity: .init(floatLiteral: 1.0))
 
             let entity = ModelEntity(mesh: mesh, materials: [mat])
-            entity.position = SIMD3<Float>(b.centerX, floorY + 0.004, b.centerZ)
+            entity.position = SIMD3<Float>(b.centerX, floorY + 0.005, b.centerZ)
             worldAnchor.addChild(entity)
             floorOverlayEntity = entity
         } catch {
@@ -1060,17 +946,15 @@ public final class ARSessionManager: ObservableObject {
 
         let root = ModelEntity(mesh: shellMesh, materials: [shellMat])
 
-        // Active suction strip inside the outer shell
         if let innerMesh = makePolygonMesh(footprint.effectivePolygon, yOffset: 0.002) {
             var innerMat = makeUnlitMaterial()
             innerMat.color = .init(tint: UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.72))
-            innerMat.blending = .transparent(opacity: .init(floatLiteral: 0.75))
+            innerMat.blending = .transparent(opacity: .init(floatLiteral: 0.65))
             let inner = ModelEntity(mesh: innerMesh, materials: [innerMat])
             root.addChild(inner)
             headInnerEntity = inner
         }
 
-        // Crisp front direction arrow pointing along local `+Z`
         let arrowPoly = [
             FloorPoint(0, footprint.depthMeters * 0.85),
             FloorPoint(-0.025, footprint.depthMeters * 0.42),
@@ -1093,16 +977,14 @@ public final class ARSessionManager: ObservableObject {
         guard let entity = headGhostEntity else { return }
         entity.isEnabled = true
         entity.position = SIMD3<Float>(pose.center.x, lockedFloorY + 0.012, pose.center.z)
-        // Rotate local (x, z) by `+yaw` matching `HeadPose2D.transformLocal`:
-        // x' = x cos - z sin, z' = x sin + z cos  ==> rotation around world -Y by `yaw` (or +Y by `-yaw`)!
         entity.orientation = simd_quatf(angle: -pose.yawRadians, axis: SIMD3<Float>(0, 1, 0))
 
         if let inner = headInnerEntity {
             var mat = makeUnlitMaterial()
             mat.color = .init(tint: active
-                ? UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.78)
-                : UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 0.65))
-            mat.blending = .transparent(opacity: .init(floatLiteral: 0.78))
+                ? UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.72)
+                : UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 0.60))
+            mat.blending = .transparent(opacity: .init(floatLiteral: 0.65))
             inner.model?.materials = [mat]
         }
     }
@@ -1117,8 +999,6 @@ public final class ARSessionManager: ObservableObject {
         }
     }
 
-    /// Fan mesh builder for simple 2D floor polygons in RealityKit (`x, z` plane),
-    /// ensuring `+Y` upward triangle winding so meshes render reliably on iOS 17+.
     private func makePolygonMesh(_ poly: [FloorPoint], yOffset: Float) -> MeshResource? {
         guard poly.count >= 3 else { return nil }
         let c = PolygonMath.centroid(poly)

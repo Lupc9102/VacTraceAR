@@ -269,57 +269,62 @@ public enum CoverageTheme: String, CaseIterable, Identifiable, Sendable, Codable
         }
     }
 
-    /// Returns RGBA `(0...255)` for a grid cell value:
-    /// `0` = outside floor, `1` = uncovered, `2` = 1 pass, `3` = 2 passes, `4+` = 3+ passes.
+    /// Returns straight RGBA `(0...255)` for a grid cell value (premultiplied inside `CoverageGrid.renderRGBA`):
+    /// `0` = outside floor / furniture cutout, `1` = uncovered, `2` = 1 pass, `3` = 2 passes, `4+` = 3+ passes.
     public func rgba(cellValue: UInt8, isBorder: Bool, isGridLine: Bool) -> (UInt8, UInt8, UInt8, UInt8) {
         if cellValue == 0 {
             return (0, 0, 0, 0)
         }
         if isBorder {
             if cellValue == 1 {
-                return (96, 195, 255, 210)
+                return (100, 200, 255, 130)
             } else {
-                return (90, 245, 165, 210)
+                switch self {
+                case .blueToClear:
+                    return (90, 235, 170, 55)
+                case .blueToGreen, .blueToHeatmap:
+                    return (80, 240, 160, 135)
+                }
             }
         }
         switch self {
-        case .blueToGreen:
-            switch cellValue {
-            case 1:
-                return isGridLine ? (80, 175, 255, 145) : (32, 128, 255, 118)
-            case 2:
-                return isGridLine ? (85, 235, 155, 130) : (28, 204, 122, 112)
-            case 3:
-                return (20, 224, 142, 138)
-            default:
-                return (16, 235, 168, 158)
-            }
         case .blueToClear:
             switch cellValue {
             case 1:
-                return isGridLine ? (95, 185, 255, 165) : (28, 124, 255, 142)
-            case 2:
-                return (60, 235, 150, 22)
+                // Crystal-clear translucent blue (~29% opacity) so wood/tile/carpet shows cleanly underneath!
+                return isGridLine ? (120, 200, 255, 92) : (30, 132, 255, 74)
             default:
+                // Vacuumed -> completely clear, showing bare real floor with zero blue overlay!
                 return (0, 0, 0, 0)
+            }
+        case .blueToGreen:
+            switch cellValue {
+            case 1:
+                return isGridLine ? (120, 200, 255, 92) : (30, 132, 255, 74)
+            case 2:
+                return isGridLine ? (100, 238, 165, 95) : (26, 210, 125, 82)
+            case 3:
+                return (20, 224, 142, 102)
+            default:
+                return (16, 235, 168, 118)
             }
         case .blueToHeatmap:
             switch cellValue {
             case 1:
-                return isGridLine ? (80, 175, 255, 145) : (30, 110, 255, 122)
+                return isGridLine ? (120, 200, 255, 92) : (30, 120, 255, 76)
             case 2:
-                return (28, 214, 176, 128)
+                return (28, 214, 176, 84)
             case 3:
-                return (68, 228, 92, 145)
+                return (68, 228, 92, 100)
             default:
-                return (248, 206, 54, 158)
+                return (248, 206, 54, 118)
             }
         }
     }
 }
 
 public enum TrackingMode: String, CaseIterable, Identifiable, Sendable {
-    case autoLiDAR = "lidar"
+    case boxTrack = "box"
     case aimReticle = "aim"
     case wandMount = "wand"
     case manualTest = "manual"
@@ -328,7 +333,7 @@ public enum TrackingMode: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .autoLiDAR: return "LiDAR Auto"
+        case .boxTrack: return "Box Track"
         case .aimReticle: return "Aim Reticle"
         case .wandMount: return "Wand Clip"
         case .manualTest: return "Manual Dial"
@@ -337,7 +342,7 @@ public enum TrackingMode: String, CaseIterable, Identifiable, Sendable {
 
     public var shortName: String {
         switch self {
-        case .autoLiDAR: return "Auto"
+        case .boxTrack: return "Box"
         case .aimReticle: return "Aim"
         case .wandMount: return "Wand"
         case .manualTest: return "Test"
@@ -346,7 +351,7 @@ public enum TrackingMode: String, CaseIterable, Identifiable, Sendable {
 
     public var symbolName: String {
         switch self {
-        case .autoLiDAR: return "viewfinder.circle.fill"
+        case .boxTrack: return "rectangle.dashed.badge.record"
         case .aimReticle: return "scope"
         case .wandMount: return "iphone.gen3"
         case .manualTest: return "dial.medium.fill"
@@ -372,9 +377,33 @@ public enum YawControlMode: String, CaseIterable, Identifiable, Sendable {
 
 public enum AppStage: Sendable, Equatable {
     case scanningFloor
-    case configuringHead
+    case drawingHeadBox
     case vacuuming
     case summary
+}
+
+/// Real-world measurement computed by raycasting the 4 corners of a screen-drawn box onto `y = floorY`.
+public struct BoxCalibrationResult: Sendable, Equatable {
+    public let center: FloorPoint
+    public let widthMeters: Float
+    public let depthMeters: Float
+    public let yawRadians: Float
+    /// Normalized UIKit portrait rect `(0...1)` with top-left origin.
+    public let normalizedScreenRect: [Float]
+
+    public init(
+        center: FloorPoint,
+        widthMeters: Float,
+        depthMeters: Float,
+        yawRadians: Float,
+        normalizedScreenRect: [Float]
+    ) {
+        self.center = center
+        self.widthMeters = widthMeters
+        self.depthMeters = depthMeters
+        self.yawRadians = yawRadians
+        self.normalizedScreenRect = normalizedScreenRect
+    }
 }
 
 public struct VacuumStats: Sendable, Equatable {

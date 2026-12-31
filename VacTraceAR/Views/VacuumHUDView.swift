@@ -11,172 +11,204 @@ struct VacuumHUDView: View {
     }
 
     var body: some View {
-        ZStack {
-            // Aim reticle crosshair when in Aim mode
-            if manager.trackingMode == .aimReticle && !manager.isPaused {
-                VStack(spacing: 4) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .shadow(color: .black.opacity(0.7), radius: 3)
-                    Text("AIM AT VACUUM HEAD")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.black.opacity(0.45), in: Capsule())
+        GeometryReader { geo in
+            ZStack {
+                // Live Vision tracking box overlay so you always see what's locked!
+                if manager.trackingMode == .boxTrack,
+                   let normRect = manager.trackedScreenRect,
+                   !manager.isPaused {
+                    let r = CGRect(
+                        x: normRect.minX * geo.size.width,
+                        y: normRect.minY * geo.size.height,
+                        width: normRect.width * geo.size.width,
+                        height: normRect.height * geo.size.height
+                    )
+                    Rectangle()
+                        .stroke(Color.mint.opacity(0.95), lineWidth: 2.5)
+                        .frame(width: max(18, r.width), height: max(18, r.height))
+                        .position(x: r.midX, y: r.midY)
+                        .allowsHitTesting(false)
                 }
-            }
 
-            VStack(spacing: 0) {
-                // Top HUD row
-                HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 2) {
-                            Text(String(format: "%.1f", manager.stats.coveragePercent))
-                                .font(.system(size: 38, weight: .heavy, design: .rounded).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .contentTransition(.numericText())
-                            Text("%")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.mint)
-                        }
-                        Text(String(format: "%.2f / %.2f m² · %@", manager.stats.coveredAreaM2, manager.stats.totalFloorAreaM2, timerText))
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.82))
+                // Aim reticle crosshair when in Aim mode
+                if manager.trackingMode == .aimReticle && !manager.isPaused {
+                    VStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .shadow(color: .black.opacity(0.7), radius: 3)
+                        Text("AIM AT VACUUM HEAD")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.45), in: Capsule())
+                    }
+                    .allowsHitTesting(false)
+                }
 
-                        // Live tracking status pill
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(statusDotColor)
-                                .frame(width: 7, height: 7)
-                            Text(manager.isPaused ? "Paused" : manager.diagnostics.statusText)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
+                VStack(spacing: 0) {
+                    // Top HUD row
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                Text(String(format: "%.1f", manager.stats.coveragePercent))
+                                    .font(.system(size: 38, weight: .heavy, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .contentTransition(.numericText())
+                                Text("%")
+                                    .font(.title3.weight(.bold))
+                                    .foregroundStyle(.mint)
+                            }
+                            Text(String(format: "%.2f / %.2f m² · %@", manager.stats.coveredAreaM2, manager.stats.totalFloorAreaM2, timerText))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.82))
+
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(statusDotColor)
+                                    .frame(width: 7, height: 7)
+                                Text(manager.isPaused ? "Paused" : manager.diagnostics.statusText)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                            .padding(.top, 2)
                         }
-                        .padding(.top, 2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+
+                        Spacer()
+
+                        // Live overhead minimap (shows crisp floor plan + bed cutout!)
+                        Button {
+                            showExpandedMap = true
+                        } label: {
+                            MinimapView(
+                                image: manager.minimapImage,
+                                grid: manager.coverageGrid,
+                                headPose: manager.currentHeadPose,
+                                footprint: manager.footprint
+                            )
+                            .frame(width: 96, height: 96)
+                        }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.top, 10)
 
                     Spacer()
 
-                    // Live overhead minimap
-                    Button {
-                        showExpandedMap = true
-                    } label: {
-                        MinimapView(
-                            image: manager.minimapImage,
-                            grid: manager.coverageGrid,
-                            headPose: manager.currentHeadPose,
-                            footprint: manager.footprint
-                        )
-                        .frame(width: 96, height: 96)
+                    if showControls || manager.trackingMode == .manualTest {
+                        AngleAndTestDrawer(manager: manager)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
 
-                Spacer()
-
-                // Expandable angle / manual-test drawer
-                if showControls || manager.trackingMode == .manualTest {
-                    AngleAndTestDrawer(manager: manager)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                }
-
-                // Bottom action bar
-                VStack(spacing: 10) {
-                    // Tracking mode switcher
-                    Picker("Mode", selection: $manager.trackingMode) {
-                        ForEach(TrackingMode.allCases) { mode in
-                            Text(mode.shortName).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            manager.togglePause()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: manager.isPaused ? "play.fill" : "pause.fill")
-                                Text(manager.isPaused ? "Resume" : "Pause")
-                                    .font(.subheadline.weight(.semibold))
+                    // Bottom action bar
+                    VStack(spacing: 10) {
+                        Picker("Mode", selection: $manager.trackingMode) {
+                            ForEach(TrackingMode.allCases) { mode in
+                                Text(mode.shortName).tag(mode)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(manager.isPaused ? Color.orange : Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 14))
-                            .foregroundStyle(.white)
                         }
+                        .pickerStyle(.segmented)
 
-                        Button {
-                            withAnimation(.spring(duration: 0.25)) {
-                                showControls.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "rotate.right.fill")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 46, height: 46)
-                                .background(showControls ? Color.blue : Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
-                                .foregroundStyle(.white)
-                        }
-
-                        Menu {
-                            Picker("Theme", selection: $manager.theme) {
-                                ForEach(CoverageTheme.allCases) { t in
-                                    Text(t.displayName).tag(t)
+                        HStack(spacing: 8) {
+                            Button {
+                                manager.togglePause()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: manager.isPaused ? "play.fill" : "pause.fill")
+                                    Text(manager.isPaused ? "Resume" : "Pause")
+                                        .font(.subheadline.weight(.semibold))
                                 }
-                            }
-                            Toggle("Show 25 cm Grid", isOn: $manager.showSubtleGrid)
-                            Divider()
-                            Button {
-                                manager.stage = .configuringHead
-                                manager.syncBridgeConfig()
-                            } label: {
-                                Label("Edit Vacuum Head", systemImage: "slider.horizontal.3")
-                            }
-                            Button {
-                                manager.runEdgeCaseDemo()
-                            } label: {
-                                Label("Demo: Straight / 90° / 45°", systemImage: "sparkles")
-                            }
-                            Button(role: .destructive) {
-                                manager.resetCoverageOnly()
-                            } label: {
-                                Label("Clear Painted Floor", systemImage: "arrow.counterclockwise")
-                            }
-                            Button(role: .destructive) {
-                                manager.rescanRoom()
-                            } label: {
-                                Label("Scan New Room", systemImage: "camera.viewfinder")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle.fill")
-                                .font(.title3)
-                                .frame(width: 46, height: 46)
-                                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(manager.isPaused ? Color.orange : Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 14))
                                 .foregroundStyle(.white)
-                        }
+                            }
 
-                        Button {
-                            manager.finishVacuuming()
-                        } label: {
-                            Image(systemName: "checkmark")
-                                .font(.body.weight(.bold))
-                                .frame(width: 46, height: 46)
-                                .background(Color.green, in: RoundedRectangle(cornerRadius: 14))
-                                .foregroundStyle(.black)
+                            Button {
+                                manager.reopenDrawBox()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "rectangle.dashed")
+                                    Text("Rebox")
+                                        .font(.caption.weight(.bold))
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 46)
+                                .background(Color.blue.opacity(0.75), in: RoundedRectangle(cornerRadius: 14))
+                                .foregroundStyle(.white)
+                            }
+
+                            Button {
+                                withAnimation(.spring(duration: 0.25)) {
+                                    showControls.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "rotate.right.fill")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 44, height: 46)
+                                    .background(showControls ? Color.blue : Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
+                                    .foregroundStyle(.white)
+                            }
+
+                            Menu {
+                                Picker("Overlay Color", selection: $manager.theme) {
+                                    ForEach(CoverageTheme.allCases) { t in
+                                        Text(t.displayName).tag(t)
+                                    }
+                                }
+                                Toggle("Show 50 cm Grid", isOn: $manager.showSubtleGrid)
+                                Toggle("Cut out tables & chairs", isOn: $manager.excludeTablesAndChairs)
+                                Divider()
+                                Button {
+                                    manager.runEdgeCaseDemo()
+                                } label: {
+                                    Label("Demo: Straight / 90° / 45°", systemImage: "sparkles")
+                                }
+                                Button(role: .destructive) {
+                                    manager.resetCoverageOnly()
+                                } label: {
+                                    Label("Clear Painted Floor", systemImage: "arrow.counterclockwise")
+                                }
+                                Button(role: .destructive) {
+                                    manager.rescanRoom()
+                                } label: {
+                                    Label("Scan New Room", systemImage: "camera.viewfinder")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle.fill")
+                                    .font(.title3)
+                                    .frame(width: 44, height: 46)
+                                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 14))
+                                    .foregroundStyle(.white)
+                            }
+
+                            Button {
+                                manager.finishVacuuming()
+                            } label: {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.bold))
+                                    .frame(width: 44, height: 46)
+                                    .background(Color.green, in: RoundedRectangle(cornerRadius: 14))
+                                    .foregroundStyle(.black)
+                            }
                         }
                     }
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 18)
                 }
-                .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
-                .padding(.horizontal, 14)
-                .padding(.bottom, 18)
+            }
+            .onAppear {
+                manager.updateViewportSize(geo.size)
+            }
+            .onChange(of: geo.size) { _, newSize in
+                manager.updateViewportSize(newSize)
             }
         }
         .sheet(isPresented: $showExpandedMap) {
@@ -194,13 +226,13 @@ struct VacuumHUDView: View {
                     HStack(spacing: 24) {
                         StatBadge(title: "Cleaned", value: String(format: "%.1f%%", manager.stats.coveragePercent), color: .mint)
                         StatBadge(title: "2+ Passes", value: String(format: "%.0f%%", manager.stats.multiPassFraction * 100), color: .yellow)
-                        StatBadge(title: "Head", value: "\(Int(manager.footprint.widthMeters * 100))×\(Int(manager.footprint.depthMeters * 100))cm", color: .cyan)
+                        StatBadge(title: "Head", value: "\(Int(round(manager.footprint.widthMeters * 100)))×\(Int(round(manager.footprint.depthMeters * 100)))cm", color: .cyan)
                     }
                     Spacer()
                 }
                 .padding()
                 .background(Color(red: 0.04, green: 0.07, blue: 0.13))
-                .navigationTitle("Live Floor Map")
+                .navigationTitle("Live Floor Plan")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -248,7 +280,6 @@ private struct AngleAndTestDrawer: View {
                 }
             }
 
-            // Direct yaw angle dial (great for sideways thin-slice or 45° diagonal)
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Head Angle: \(Int(round(manager.manualYawDegrees)))°")

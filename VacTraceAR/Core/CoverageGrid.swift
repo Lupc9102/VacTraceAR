@@ -446,9 +446,11 @@ public final class CoverageGrid: @unchecked Sendable {
         )
     }
 
-    /// Updates the internal RGBA pixel buffer using the chosen color theme.
+    /// Updates the internal **premultiplied-alpha** RGBA pixel buffer using the chosen color theme.
+    /// Premultiplying RGB by `alpha / 255` prevents CoreGraphics/RealityKit from clamping pixels where `RGB > A`
+    /// into opaque blown-out colors!
     public func renderRGBA(theme: CoverageTheme, showSubtleGrid: Bool = true) -> [UInt8] {
-        let gridInterval = max(1, Int(round(0.25 / cellSize))) // 25 cm subtle world grid
+        let gridInterval = max(1, Int(round(0.50 / cellSize))) // 50 cm subtle architectural grid
         let count = width * height
         if rgbaBuffer.count != count * 4 {
             rgbaBuffer = [UInt8](repeating: 0, count: count * 4)
@@ -471,10 +473,17 @@ public final class CoverageGrid: @unchecked Sendable {
                 let isGrid = onZLine || (showSubtleGrid && (gx % gridInterval == 0))
                 let isBorder = borderMask[idx] != 0
                 let (r, g, b, a) = theme.rgba(cellValue: val, isBorder: isBorder, isGridLine: isGrid)
-                rgbaBuffer[px] = r
-                rgbaBuffer[px + 1] = g
-                rgbaBuffer[px + 2] = b
-                rgbaBuffer[px + 3] = a
+                if a == 0 {
+                    rgbaBuffer[px] = 0
+                    rgbaBuffer[px + 1] = 0
+                    rgbaBuffer[px + 2] = 0
+                    rgbaBuffer[px + 3] = 0
+                } else {
+                    rgbaBuffer[px] = UInt8((UInt16(r) * UInt16(a) + 127) / 255)
+                    rgbaBuffer[px + 1] = UInt8((UInt16(g) * UInt16(a) + 127) / 255)
+                    rgbaBuffer[px + 2] = UInt8((UInt16(b) * UInt16(a) + 127) / 255)
+                    rgbaBuffer[px + 3] = a
+                }
             }
         }
         isDirty = false

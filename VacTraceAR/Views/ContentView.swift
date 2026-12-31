@@ -5,18 +5,24 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            ARViewContainer(manager: manager)
-                .ignoresSafeArea()
+            if manager.stage == .scanningFloor {
+                RoomPlanScanView(manager: manager)
+            } else {
+                // Keep RealityKit `ARView` mounted continuously across Draw Box -> Vacuum -> Summary
+                // sharing the EXACT same `ARSession` that RoomPlan scanned in!
+                ARViewContainer(manager: manager)
+                    .ignoresSafeArea()
 
-            switch manager.stage {
-            case .scanningFloor:
-                ScanOverlayView(manager: manager)
-            case .configuringHead:
-                HeadSetupView(manager: manager)
-            case .vacuuming:
-                VacuumHUDView(manager: manager)
-            case .summary:
-                SummaryView(manager: manager)
+                switch manager.stage {
+                case .scanningFloor:
+                    EmptyView()
+                case .drawingHeadBox:
+                    DrawHeadBoxView(manager: manager)
+                case .vacuuming:
+                    VacuumHUDView(manager: manager)
+                case .summary:
+                    SummaryView(manager: manager)
+                }
             }
         }
         .statusBarHidden(manager.stage == .vacuuming)
