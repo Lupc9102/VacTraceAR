@@ -528,12 +528,11 @@ public final class ARSessionManager: ObservableObject {
             } else {
                 scanPreviewTexture = try TextureResource.generate(from: cgImage, options: .init(semantic: .color))
             }
-            var mat = UnlitMaterial(applyPostProcessToneMap: false)
+            var mat = makeUnlitMaterial()
             if let tex = scanPreviewTexture {
                 mat.color = .init(tint: .white.withAlphaComponent(0.75), texture: .init(tex))
             }
             mat.blending = .transparent(opacity: .init(floatLiteral: 0.72))
-            mat.faceCulling = .none
 
             if let entity = scanPreviewEntity {
                 entity.model?.mesh = mesh
@@ -1013,10 +1012,9 @@ public final class ARSessionManager: ObservableObject {
         do {
             let tex = try TextureResource.generate(from: cg, options: .init(semantic: .color))
             floorTexture = tex
-            var mat = UnlitMaterial(applyPostProcessToneMap: false)
+            var mat = makeUnlitMaterial()
             mat.color = .init(tint: .white, texture: .init(tex))
             mat.blending = .transparent(opacity: .init(floatLiteral: 1.0))
-            mat.faceCulling = .none
 
             let entity = ModelEntity(mesh: mesh, materials: [mat])
             entity.position = SIMD3<Float>(b.centerX, floorY + 0.004, b.centerZ)
@@ -1051,34 +1049,31 @@ public final class ARSessionManager: ObservableObject {
         headArrowEntity = nil
 
         guard let shellMesh = makePolygonMesh(footprint.shellPolygon, yOffset: 0) else { return }
-        var shellMat = UnlitMaterial(applyPostProcessToneMap: false)
+        var shellMat = makeUnlitMaterial()
         shellMat.color = .init(tint: UIColor(white: 1.0, alpha: 0.25))
         shellMat.blending = .transparent(opacity: .init(floatLiteral: 0.55))
-        shellMat.faceCulling = .none
 
         let root = ModelEntity(mesh: shellMesh, materials: [shellMat])
 
         // Active suction strip inside the outer shell
         if let innerMesh = makePolygonMesh(footprint.effectivePolygon, yOffset: 0.002) {
-            var innerMat = UnlitMaterial(applyPostProcessToneMap: false)
+            var innerMat = makeUnlitMaterial()
             innerMat.color = .init(tint: UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.72))
             innerMat.blending = .transparent(opacity: .init(floatLiteral: 0.75))
-            innerMat.faceCulling = .none
             let inner = ModelEntity(mesh: innerMesh, materials: [innerMat])
             root.addChild(inner)
             headInnerEntity = inner
         }
 
-        // Crisp front direction arrow pointing along local `-Z` / `+Z` (axis chevron)
+        // Crisp front direction arrow pointing along local `+Z`
         let arrowPoly = [
             FloorPoint(0, footprint.depthMeters * 0.85),
             FloorPoint(-0.025, footprint.depthMeters * 0.42),
             FloorPoint(0.025, footprint.depthMeters * 0.42)
         ]
         if let arrowMesh = makePolygonMesh(arrowPoly, yOffset: 0.004) {
-            var arrowMat = UnlitMaterial(applyPostProcessToneMap: false)
+            var arrowMat = makeUnlitMaterial()
             arrowMat.color = .init(tint: .white)
-            arrowMat.faceCulling = .none
             let arrow = ModelEntity(mesh: arrowMesh, materials: [arrowMat])
             root.addChild(arrow)
             headArrowEntity = arrow
@@ -1098,17 +1093,27 @@ public final class ARSessionManager: ObservableObject {
         entity.orientation = simd_quatf(angle: -pose.yawRadians, axis: SIMD3<Float>(0, 1, 0))
 
         if let inner = headInnerEntity {
-            var mat = UnlitMaterial(applyPostProcessToneMap: false)
+            var mat = makeUnlitMaterial()
             mat.color = .init(tint: active
                 ? UIColor(red: 0.16, green: 0.94, blue: 0.58, alpha: 0.78)
                 : UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 0.65))
             mat.blending = .transparent(opacity: .init(floatLiteral: 0.78))
-            mat.faceCulling = .none
             inner.model?.materials = [mat]
         }
     }
 
-    /// Ear-clipping / fan mesh builder for simple 2D floor polygons in RealityKit (`x, z` plane).
+    private func makeUnlitMaterial() -> UnlitMaterial {
+        if #available(iOS 18.0, *) {
+            var mat = UnlitMaterial(applyPostProcessToneMap: false)
+            mat.faceCulling = .none
+            return mat
+        } else {
+            return UnlitMaterial()
+        }
+    }
+
+    /// Fan mesh builder for simple 2D floor polygons in RealityKit (`x, z` plane),
+    /// ensuring `+Y` upward triangle winding so meshes render reliably on iOS 17+.
     private func makePolygonMesh(_ poly: [FloorPoint], yOffset: Float) -> MeshResource? {
         guard poly.count >= 3 else { return nil }
         let c = PolygonMath.centroid(poly)
@@ -1123,9 +1128,16 @@ public final class ARSessionManager: ObservableObject {
         for i in 0..<count {
             let a = UInt32(i + 1)
             let b = UInt32(((i + 1) % count) + 1)
-            indices.append(0)
-            indices.append(a)
-            indices.append(b)
+            let crossY = simd_cross(positions[Int(a)] - positions[0], positions[Int(b)] - positions[0]).y
+            if crossY >= 0 {
+                indices.append(0)
+                indices.append(a)
+                indices.append(b)
+            } else {
+                indices.append(0)
+                indices.append(b)
+                indices.append(a)
+            }
         }
         var desc = MeshDescriptor(name: "HeadFootprint")
         desc.positions = MeshBuffer(positions)
