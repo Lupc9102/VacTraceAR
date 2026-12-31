@@ -197,9 +197,14 @@ public enum ContrastHeadDetector {
             mask[i] = 1
         }
 
-        // 4. Morphological Open (1 px: kills floor-grain specks & thin wand noise) + Close (2 px: fills hood glare).
-        let opened = erode(mask, w: gw, h: gh, radius: 1)
-        let openedClean = dilate(opened, w: gw, h: gh, radius: 1)
+        // 4. Morphological Open (kills floor-grain specks & thin wand stalks sticking out behind the nozzle!)
+        //    + Close (fills specular glare pinholes on glossy plastic hoods).
+        //    Only apply radius-2 opening if it keeps at least 40% of the foreground (protects thin crevice tools!).
+        let opened1 = dilate(erode(mask, w: gw, h: gh, radius: 1), w: gw, h: gh, radius: 1)
+        let opened2 = dilate(erode(mask, w: gw, h: gh, radius: 2), w: gw, h: gh, radius: 2)
+        let c1 = opened1.reduce(0) { $0 + Int($1) }
+        let c2 = opened2.reduce(0) { $0 + Int($1) }
+        let openedClean = (c1 > 0 && Float(c2) >= Float(c1) * 0.45) ? opened2 : opened1
         let closed = erode(dilate(openedClean, w: gw, h: gh, radius: 2), w: gw, h: gh, radius: 2)
 
         // 5. Pick the best connected component anchored near the center of the user's drawn box!
@@ -467,8 +472,8 @@ public enum ContrastHeadDetector {
         }
         let sortedU = uVals.sorted()
         let sortedV = vVals.sorted()
-        let lo = Int(Float(points.count - 1) * 0.025)
-        let hi = Int(Float(points.count - 1) * 0.975)
+        let lo = Int(Float(points.count - 1) * 0.015)
+        let hi = Int(Float(points.count - 1) * 0.985)
         let uMin = sortedU[lo], uMax = sortedU[hi]
         let vMin = sortedV[lo], vMax = sortedV[hi]
 
