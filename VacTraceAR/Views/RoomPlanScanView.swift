@@ -40,9 +40,9 @@ struct RoomPlanScanView: View {
                     Spacer()
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(manager.scannedWallCount > 0 ? Color.green : Color.cyan)
+                            .fill(manager.scannedFloorCount > 0 ? Color.green : (manager.scannedWallCount > 0 ? Color.yellow : Color.cyan))
                             .frame(width: 8, height: 8)
-                        Text("\(manager.scannedWallCount) walls")
+                        Text("\(manager.scannedWallCount) walls · \(manager.scannedFloorCount) floor")
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.white)
                     }
@@ -76,7 +76,7 @@ struct RoomPlanScanView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(Color.red.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.red.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
                 }
@@ -86,18 +86,24 @@ struct RoomPlanScanView: View {
                 // Bottom action card
                 VStack(spacing: 12) {
                     if manager.supportsRoomPlan {
-                        Text("Walk around the room so RoomPlan captures straight walls, your bed, sofa & cabinets. Furniture footprints are cut out automatically.")
+                        Text(manager.isFinalizingScan
+                             ? manager.finalizingStatus
+                             : "Pan around the room so RoomPlan sees straight walls, your bed, sofa & cabinets. Furniture footprints are cut out automatically.")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(.white.opacity(0.88))
                             .multilineTextAlignment(.center)
 
                         Button {
-                            manager.requestFinishRoomPlanScan()
+                            if manager.isFinalizingScan {
+                                manager.finishNowUsingLiveSnapshot()
+                            } else {
+                                manager.requestFinishRoomPlanScan()
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 if manager.isFinalizingScan {
                                     ProgressView().tint(.white)
-                                    Text("Building Floor Plan…")
+                                    Text("Tap to Force Continue Now")
                                 } else {
                                     Image(systemName: "checkmark.rectangle.portrait.fill")
                                     Text("Finish & Lock Floor Plan")
@@ -106,10 +112,9 @@ struct RoomPlanScanView: View {
                             .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(Color.blue, in: RoundedRectangle(cornerRadius: 16))
+                            .background(manager.isFinalizingScan ? Color.orange : Color.blue, in: RoundedRectangle(cornerRadius: 16))
                             .foregroundStyle(.white)
                         }
-                        .disabled(manager.isFinalizingScan)
                     }
 
                     Button {
@@ -131,6 +136,8 @@ struct RoomPlanScanView: View {
 
 /// Wraps Apple's native `RoomCaptureView` wired directly to the manager's **shared `ARSession`**
 /// so stopping with `pauseARSession: false` keeps exact world coordinates locked for RealityKit!
+/// Also extracts live `CapturedRoom` floor + furniture snapshots on every update so finishing
+/// never stalls even if `RoomBuilder` or `didEndWith` hangs.
 private struct RoomPlanCaptureContainer: UIViewRepresentable {
     let manager: ARSessionManager
 
@@ -143,7 +150,10 @@ private struct RoomPlanCaptureContainer: UIViewRepresentable {
         view.isModelEnabled = true
         view.captureSession.delegate = context.coordinator
         context.coordinator.captureView = view
-        context.coordinator.startScan()
+        // Start slightly deferred so the view is mounted in a window with non-zero bounds.
+        DispatchQueue.main.async {
+            context.coordinator.startScan()
+        }
         return view
     }
 
@@ -164,6 +174,7 @@ private struct RoomPlanCaptureContainer: UIViewRepresentable {
         weak var captureView: RoomCaptureView?
         var lastScanTrigger: Int
         var lastFinishTrigger: Int
+        private var hasStoppedForCurrentRun = false
 
         init(manager: ARSessionManager) {
             self.manager = manager
@@ -173,38 +184,45 @@ private struct RoomPlanCaptureContainer: UIViewRepresentable {
 
         func startScan() {
             guard let captureView else { return }
+            hasStoppedForCurrentRun = false
+            captureView.captureSession.delegate = self
             var config = RoomCaptureSession.Configuration()
             config.isCoachingEnabled = true
             captureView.captureSession.run(configuration: config)
         }
 
         func stopAndKeepARSession() {
-            guard let captureView else { return }
-            // Keep the underlying ARSession running so RoomPlan walls/bed cutouts stay locked to the room!
+            guard let captureView, !hasStoppedForCurrentRun else { return }
+            hasStoppedForCurrentRun = true
+            // Keep underlying ARSession alive so RoomPlan walls/bed cutouts stay locked to the room!
             captureView.captureSession.stop(pauseARSession: false)
         }
 
-        nonisolated func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
+        private nonisolated func forwardLiveRoom(_ room: CapturedRoom) {
             let wallCount = room.walls.count
-            let labels = room.objects.map { obj -> String in
-                switch obj.category {
-                case .bed: return "Bed"
-                case .sofa: return "Sofa"
-                case .storage: return "Cabinet"
-                case .table: return "Table"
-                case .chair: return "Chair"
-                case .refrigerator: return "Fridge"
-                case .toilet: return "Toilet"
-                case .bathtub: return "Tub"
-                default: return "Furniture"
-                }
-            }
+            let extracted = RoomPlanFloorBuilder.extract(from: room)
             Task { @MainActor [weak self] in
-                self?.manager.updateLiveRoomPlanStats(walls: wallCount, obstacles: labels)
+                self?.manager.updateLiveRoomPlanSnapshot(
+                    walls: wallCount,
+                    floors: extracted.floors,
+                    obstacles: extracted.obstacles
+                )
             }
         }
 
-        nonisolated func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: (any Error)?) {
+        nonisolated func captureSession(_ session: RoomCaptureSession, didAdd room: CapturedRoom) {
+            forwardLiveRoom(room)
+        }
+
+        nonisolated func captureSession(_ session: RoomCaptureSession, didChange room: CapturedRoom) {
+            forwardLiveRoom(room)
+        }
+
+        nonisolated func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
+            forwardLiveRoom(room)
+        }
+
+        nonisolated func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: Error?) {
             let errMsg = error?.localizedDescription
             Task { @MainActor [weak self] in
                 self?.manager.handleRoomPlanFinished(data: data, error: errMsg)

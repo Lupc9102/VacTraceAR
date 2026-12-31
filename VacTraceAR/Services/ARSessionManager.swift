@@ -187,11 +187,16 @@ public final class ARSessionManager: ObservableObject {
     @Published public var supportsRoomPlan: Bool = false
     @Published public var supportsLiDAR: Bool = false
     @Published public var isFinalizingScan: Bool = false
+    @Published public var finalizingStatus: String = "Building Floor Plan…"
     @Published public var scannedWallCount: Int = 0
+    @Published public var scannedFloorCount: Int = 0
     @Published public var scannedObstacleNames: [String] = []
     @Published public var roomPlanScanTrigger: Int = 0
     @Published public var roomPlanFinishTrigger: Int = 0
     @Published public var sessionError: String?
+
+    private var hasFinalizedCurrentScan: Bool = false
+    private var finalizeTimeoutTask: Task<Void, Never>?
 
     // Box calibration & live tracking feedback
     @Published public var trackedScreenRect: CGRect?
@@ -249,61 +254,165 @@ public final class ARSessionManager: ObservableObject {
 
     // MARK: - RoomPlan Stage 1
 
-    public func updateLiveRoomPlanStats(walls: Int, obstacles: [String]) {
+    public func updateLiveRoomPlanSnapshot(
+        walls: Int,
+        floors: [RoomFloorBoundary],
+        obstacles: [RoomObstacleFootprint]
+    ) {
         scannedWallCount = walls
+        scannedFloorCount = floors.count
+        let refY = floors.first?.floorY
         scannedObstacleNames = obstacles
+            .filter { obs in
+                guard let refY else { return true }
+                return obs.bottomY <= refY + RoomPlanFloorBuilder.maxFloorStandingBaseOffset
+            }
+            .map(\.label)
+
+        // Continuously cache the live RoomPlan snapshot so finishing NEVER hangs waiting on post-processing!
+        if !floors.isEmpty {
+            cachedFloors = floors
+        }
+        if !obstacles.isEmpty {
+            cachedObstacles = obstacles
+        }
     }
 
     public func requestFinishRoomPlanScan() {
+        guard !isFinalizingScan else { return }
+        hasFinalizedCurrentScan = false
         isFinalizingScan = true
+        finalizingStatus = "Stopping RoomPlan…"
         sessionError = nil
         roomPlanFinishTrigger += 1
+
+        // Safety watchdog: if iOS RoomPlan `didEndWith` or `RoomBuilder` stalls > 2.5 s,
+        // automatically finish using the live `didUpdate` architectural snapshot (or ARKit planes).
+        finalizeTimeoutTask?.cancel()
+        finalizeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self, !self.hasFinalizedCurrentScan else { return }
+            self.finalizingStatus = "Using live floor plan…"
+            self.finishFromLiveSnapshotOrPlanes(reason: "RoomPlan export timed out — using live floor plan snapshot.")
+        }
+    }
+
+    public func finishNowUsingLiveSnapshot() {
+        guard !hasFinalizedCurrentScan else { return }
+        finalizeTimeoutTask?.cancel()
+        finishFromLiveSnapshotOrPlanes(reason: nil)
     }
 
     /// Called once `RoomCaptureSession` ends with `CapturedRoomData` (while `arSession` stays running!).
     public func handleRoomPlanFinished(data: CapturedRoomData?, error: String?) {
+        guard !hasFinalizedCurrentScan else { return }
         if let error, data == nil {
-            isFinalizingScan = false
-            sessionError = error
+            finalizeTimeoutTask?.cancel()
+            finishFromLiveSnapshotOrPlanes(reason: "RoomPlan notice: \(error)")
+            return
+        }
+        guard let data else {
+            finalizeTimeoutTask?.cancel()
+            finishFromLiveSnapshotOrPlanes(reason: nil)
             return
         }
 
-        Task {
+        finalizingStatus = "Beautifying walls & furniture…"
+        // CRITICAL: Run `RoomBuilder` detached off `@MainActor` so it never freezes the UI thread!
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                guard let data else {
-                    throw NSError(domain: "VacTraceAR", code: 1, userInfo: [NSLocalizedDescriptionKey: "No room scan data captured yet."])
-                }
                 let builder = RoomBuilder(options: [.beautifyObjects])
                 let room = try await builder.capturedRoom(from: data)
                 let extracted = RoomPlanFloorBuilder.extract(from: room)
 
                 await MainActor.run {
-                    self.isFinalizingScan = false
-                    self.cachedFloors = extracted.floors
-                    self.cachedObstacles = extracted.obstacles
-                    self.scannedWallCount = room.walls.count
-                    self.scannedObstacleNames = extracted.obstacles
-                        .filter { $0.bottomY <= (extracted.floors.first?.floorY ?? 0) + RoomPlanFloorBuilder.maxFloorStandingBaseOffset }
-                        .map(\.label)
-
-                    guard let locked = RoomPlanFloorBuilder.bake(
-                        floors: extracted.floors,
-                        obstacles: extracted.obstacles,
+                    guard let self, !self.hasFinalizedCurrentScan else { return }
+                    self.finalizeTimeoutTask?.cancel()
+                    if !extracted.floors.isEmpty {
+                        self.cachedFloors = extracted.floors
+                        self.cachedObstacles = extracted.obstacles
+                        self.scannedWallCount = room.walls.count
+                        self.scannedFloorCount = extracted.floors.count
+                        self.scannedObstacleNames = extracted.obstacles
+                            .filter { $0.bottomY <= (extracted.floors.first?.floorY ?? 0) + RoomPlanFloorBuilder.maxFloorStandingBaseOffset }
+                            .map(\.label)
+                    }
+                    if let locked = RoomPlanFloorBuilder.bake(
+                        floors: self.cachedFloors,
+                        obstacles: self.cachedObstacles,
                         excludeMovableTablesAndChairs: self.excludeTablesAndChairs,
                         cellSize: 0.02
-                    ) else {
-                        self.sessionError = "Couldn't extract a floor from the scan. Try panning lower around the floor and hit Finish again."
-                        return
+                    ) {
+                        self.hasFinalizedCurrentScan = true
+                        self.isFinalizingScan = false
+                        self.transitionToDrawingBox(with: locked, preserveWorldOrigin: true)
+                    } else {
+                        self.finishFromLiveSnapshotOrPlanes(reason: nil)
                     }
-                    self.transitionToDrawingBox(with: locked, preserveWorldOrigin: true)
                 }
             } catch {
                 await MainActor.run {
-                    self.isFinalizingScan = false
-                    self.sessionError = "RoomPlan processing error: \(error.localizedDescription)"
+                    guard let self, !self.hasFinalizedCurrentScan else { return }
+                    self.finalizeTimeoutTask?.cancel()
+                    self.finishFromLiveSnapshotOrPlanes(reason: "RoomBuilder failed (\(error.localizedDescription)) — used live snapshot.")
                 }
             }
         }
+    }
+
+    private func finishFromLiveSnapshotOrPlanes(reason: String?) {
+        guard !hasFinalizedCurrentScan else { return }
+
+        // 1. Try cached live RoomPlan floor polygons + furniture cutouts first!
+        if !cachedFloors.isEmpty,
+           let locked = RoomPlanFloorBuilder.bake(
+               floors: cachedFloors,
+               obstacles: cachedObstacles,
+               excludeMovableTablesAndChairs: excludeTablesAndChairs,
+               cellSize: 0.02
+           ) {
+            hasFinalizedCurrentScan = true
+            isFinalizingScan = false
+            finalizeTimeoutTask?.cancel()
+            transitionToDrawingBox(with: locked, preserveWorldOrigin: true)
+            return
+        }
+
+        // 2. Fallback: extract floor height & extent from ARKit horizontal plane anchors inside `arSession`.
+        if let frame = arSession.currentFrame {
+            let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }.filter { $0.alignment == .horizontal }
+            if !planes.isEmpty {
+                let scanner = FloorScannerModel(tileSize: 0.04)
+                for p in planes {
+                    let boundary = p.geometry.boundaryVertices.map { v -> FloorPoint in
+                        let w = p.transform * SIMD4<Float>(v.x, v.y, v.z, 1.0)
+                        return FloorPoint(w.x, w.z)
+                    }
+                    let c = p.transform * SIMD4<Float>(p.center.x, p.center.y, p.center.z, 1.0)
+                    scanner.upsertPlane(FloorPlaneSample(
+                        id: p.identifier,
+                        centerY: c.y,
+                        areaM2: max(0.05, p.planeExtent.width * p.planeExtent.height),
+                        worldBoundary: boundary
+                    ))
+                }
+                if let baked = scanner.bakeLockedFloor(cellSize: 0.02) {
+                    hasFinalizedCurrentScan = true
+                    isFinalizingScan = false
+                    finalizeTimeoutTask?.cancel()
+                    transitionToDrawingBox(with: baked, preserveWorldOrigin: true)
+                    return
+                }
+            }
+        }
+
+        // 3. Never stay stuck spinning — clearly report what happened and let the user continue scanning or use demo floor!
+        isFinalizingScan = false
+        finalizeTimeoutTask?.cancel()
+        sessionError = reason ?? "No floor captured yet. Aim down at the floor & walls for a few seconds, or tap Try Demo Floor."
+        // Restart scanning trigger cleanly if RoomPlan had already stopped.
+        arSession.delegate = nil
+        roomPlanScanTrigger += 1
     }
 
     /// Non-LiDAR / Simulator demo floor — includes a clean virtual bed cutout so you can verify
