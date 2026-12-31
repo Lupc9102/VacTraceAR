@@ -972,24 +972,29 @@ public final class ARSessionManager: ObservableObject {
         let cy = b.centerZ
         let t0 = CACurrentMediaTime()
 
+        func demoLine(x: Float, zStart: Float, zEnd: Float, yaw: Float, startTime: TimeInterval) -> HeadPose2D {
+            grid.breakStroke()
+            let steps = 16
+            var last = HeadPose2D(center: FloorPoint(x, zStart), yawRadians: yaw, timestamp: startTime)
+            for i in 0...steps {
+                let frac = Float(i) / Float(steps)
+                let pose = HeadPose2D(
+                    center: FloorPoint(x, zStart + (zEnd - zStart) * frac),
+                    yawRadians: yaw,
+                    timestamp: startTime + Double(i) * 0.04
+                )
+                grid.applyPose(pose, footprint: footprint)
+                last = pose
+            }
+            return last
+        }
+
         // 1. Wide forward push (yaw = 0°, move along Z)
-        let p1 = HeadPose2D(center: FloorPoint(b.centerX - 0.65, cy + 0.55), yawRadians: 0, timestamp: t0)
-        grid.breakStroke()
-        grid.applyPose(p1, footprint: footprint)
-        grid.applyPose(HeadPose2D(center: FloorPoint(b.centerX - 0.65, cy - 0.55), yawRadians: 0, timestamp: t0 + 0.5), footprint: footprint)
-
+        _ = demoLine(x: b.centerX - 0.65, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: 0, startTime: t0)
         // 2. Sideways thin slice (yaw = 90°, move along Z)
-        let p2 = HeadPose2D(center: FloorPoint(b.centerX, cy + 0.55), yawRadians: .pi * 0.5, timestamp: t0 + 1.0)
-        grid.breakStroke()
-        grid.applyPose(p2, footprint: footprint)
-        grid.applyPose(HeadPose2D(center: FloorPoint(b.centerX, cy - 0.55), yawRadians: .pi * 0.5, timestamp: t0 + 1.5), footprint: footprint)
-
+        _ = demoLine(x: b.centerX, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: .pi * 0.5, startTime: t0 + 1.0)
         // 3. Diagonal 45° band (yaw = 45°, move along Z)
-        let p3 = HeadPose2D(center: FloorPoint(b.centerX + 0.65, cy + 0.55), yawRadians: .pi * 0.25, timestamp: t0 + 2.0)
-        grid.breakStroke()
-        grid.applyPose(p3, footprint: footprint)
-        let endPose = HeadPose2D(center: FloorPoint(b.centerX + 0.65, cy - 0.55), yawRadians: .pi * 0.25, timestamp: t0 + 2.5)
-        grid.applyPose(endPose, footprint: footprint)
+        let endPose = demoLine(x: b.centerX + 0.65, zStart: cy + 0.55, zEnd: cy - 0.55, yaw: .pi * 0.25, startTime: t0 + 2.0)
 
         currentHeadPose = endPose
         updateHeadGhostTransform(pose: endPose, active: true)
