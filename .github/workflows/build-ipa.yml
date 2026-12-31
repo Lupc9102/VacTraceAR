@@ -1,0 +1,83 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          echo "Available Xcodes:"
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Selecting: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos || true
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build & Run Swift Testing Unit Tests (Simulator)
+        run: |
+          SIM_LINE=$(xcrun simctl list devices available iPhone | grep -E "iPhone [0-9]" | head -n 1 || true)
+          echo "Picked simulator line: $SIM_LINE"
+          SIM_ID=$(echo "$SIM_LINE" | grep -Eo '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' | head -n 1)
+          echo "Simulator UDID: $SIM_ID"
+          xcodebuild \
+            -project VacTraceAR.xcodeproj \
+            -scheme VacTraceAR \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Build Unsigned Release IPA (iphoneos)
+        run: |
+          rm -rf build Payload VacTraceAR.ipa
+          xcodebuild \
+            -project VacTraceAR.xcodeproj \
+            -scheme VacTraceAR \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/VacTraceAR.app"
+          test -d "$APP_PATH"
+          echo "Binary arch check:"
+          file "$APP_PATH/VacTraceAR"
+          echo "Info.plist check:"
+          plutil -p "$APP_PATH/Info.plist" | head -n 40
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry VacTraceAR.ipa Payload
+          ls -lh VacTraceAR.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VacTraceAR-unsigned-ipa
+          path: VacTraceAR.ipa
+          if-no-files-found: error
+          retention-days: 30
