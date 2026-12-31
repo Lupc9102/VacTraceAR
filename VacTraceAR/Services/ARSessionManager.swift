@@ -108,7 +108,7 @@ private final class ARFrameBridge: NSObject, ARSessionDelegate, @unchecked Senda
             )
             var screenRect: CGRect?
             if let raw = detection?.trackedRawImageRect, vpSize.width > 1, vpSize.height > 1 {
-                let displayTx = frame.camera.displayTransform(for: .portrait, viewportSize: vpSize)
+                let displayTx = frame.displayTransform(for: .portrait, viewportSize: vpSize)
                 screenRect = BoxGeometryProjector.mapNormalizedRect(raw, using: displayTx)
             }
             onFramePose?(FramePoseUpdate(
@@ -504,7 +504,7 @@ public final class ARSessionManager: ObservableObject {
                 width: screenRect.width / viewSize.width,
                 height: screenRect.height / viewSize.height
             )
-            let invDisplay = frame.camera.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
+            let invDisplay = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
             let rawRect = BoxGeometryProjector.mapNormalizedRect(normScreen, using: invDisplay)
             let visionRect = BoxGeometryProjector.rawTopLeftToVisionBottomLeft(rawRect)
 
